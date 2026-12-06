@@ -124,10 +124,32 @@ echo ============================================================
 echo.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\local\stop_local.ps1"
 echo.
-echo   提示: 如果不想让它开机自动启动，以管理员身份运行:
-echo         schtasks /change /tn ScheduleAssistant /disable
+echo   提示: 要管理开机自启，请用桌面上的「日程助手-控制中心.cmd」
 echo.
 pause
+"""
+
+# 控制中心: 一个入口管全部（看状态 / 开关开机自启 / 启停服务 / 打开网页 / 看日志）
+CENTER = r"""@echo off
+chcp 936 >nul 2>&1
+title 日程助手 - 控制中心
+
+set "PS1=D:\Projects\qwen-local-tool-agent\local\control_center.ps1"
+
+if not exist "%PS1%" (
+    echo 找不到控制中心脚本:
+    echo   %PS1%
+    echo.
+    pause
+    exit /b 1
+)
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Action menu
+if errorlevel 1 (
+    echo.
+    echo 控制中心异常退出。
+    pause
+)
 """
 
 
@@ -144,16 +166,19 @@ def main():
     if not d.is_dir():
         print("桌面目录不存在，退出")
         return 1
-    for name, text in (("启动日程助手.cmd", START), ("停止日程助手.cmd", STOP)):
+    files = (("启动日程助手.cmd", START),
+             ("停止日程助手.cmd", STOP),
+             ("日程助手-控制中心.cmd", CENTER))
+    for name, text in files:
         p = d / name
         n = write(p, text)
         print(f"  已写入 {p}  ({n} 字节, GBK 无 BOM)")
 
     # 自检: 不能有 BOM, 且能被 gbk 解回原文
-    for name in ("启动日程助手.cmd", "停止日程助手.cmd"):
+    for name, _ in files:
         b = (d / name).read_bytes()
         assert not b.startswith(b"\xef\xbb\xbf"), f"{name} 带了 BOM!"
-        b.decode("gbk")
+        assert b.decode("gbk")
     print("自检通过: 无 BOM、GBK 可解码")
     return 0
 
