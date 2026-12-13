@@ -46,13 +46,21 @@ SLOTS = {
 }
 
 # ---- 约束: 「周三上午别排东西」/「别在周日下午安排任务」
+#
+# ★ 中间那段间隙必须**排除逗号、冒号**并限制得很短。
+#   早先写成 [^。；;\n]{0,14}?，惰性但能跨过标点 —— 踩过两次：
+#   · "下下周四之前弄完，然后周二上午绝对不要排事"：从"周四"吃到后面的
+#     "绝对不"，把约束错安到周四头上
+#   · 聊天记录 "组长：周三晚上别安排任何事"：从上一个"周三"（"截止这周三"）
+#     跨过"组长："吃到这里，认出了约束但**丢了"晚上"这个时段**
+#   所以间隙里不允许出现任何分隔标点。
 KF_PREFIX = re.compile(
     r"周(?P<wd>[一二三四五六日天])\s*(?P<slot>上午|早上|早晨|中午|下午|傍晚|晚上|夜里|全天|整天)?"
-    r"[^。；;\n]{0,14}?(?P<neg>别|不要|不排|别排|空着|绝对不|留给|不能排)")
+    r"[^。；;，,：:\n]{0,8}?(?P<neg>别|不要|不排|别排|空着|绝对不|留给|不能排)")
 KF_SUFFIX = re.compile(
     r"别(?:在|把)?\s*周(?P<wd>[一二三四五六日天])\s*"
     r"(?P<slot>上午|早上|早晨|中午|下午|傍晚|晚上|夜里|全天|整天)?"
-    r"[^。；;\n]{0,10}?(?:排|安排|占)")
+    r"[^。；;，,：:\n]{0,6}?(?:排|安排|占)")
 
 HARD_WORDS = ("绝对", "必须", "一定", "别")
 SOFT_WORDS = ("尽量", "最好", "能不", "如果可以")
@@ -236,11 +244,48 @@ def augment(env: dict, text: str) -> dict:
 
     out["items"] = items
 
-    # 约束: 规则全量接管（模型这一项只有 30.6%，规则高得多）
-    model_kf = [c for c in (env.get("constraints") or [])
-                if c.get("kind") == "keep_free"]
-    out["constraints"] = kf if kf else model_kf
+    # 约束处理:
+    #   1. 规则抽到了 -> 用规则的（实测留出集上 0 漏抽 0 误抽，比模型可靠得多）
+    #   2. 规则没抽到 -> 才看模型的，但**必须落地校验**：
+    #      每个约束的「周X + 时段」得真能在原文里找到对应字样，否则就是模型编的。
+    #
+    # ★ 第 2 条是关键。早先是"规则没有就直接用模型的"，结果模型凭空编约束
+    #   （比如原文根本没提周三早上），错误分析里"约束错 34%"绝大部分就是这么来的。
+    #   而规则层本身在有约束的 122 条样本上只错了 2 条 —— 问题出在兜底，不在规则。
+    if kf:
+        out["constraints"] = kf
+    else:
+        out["constraints"] = [c for c in (env.get("constraints") or [])
+                              if c.get("kind") == "keep_free"
+                              and _constraint_grounded(c, text)]
     return out
+
+
+_WD_CN = {v: k for k, v in WD.items()}          # "MO" -> "一"
+_SLOT_WORDS = {}
+for _w, _rng in SLOTS.items():
+    _SLOT_WORDS.setdefault(_rng, []).append(_w)
+
+
+def _constraint_grounded(c: dict, text: str) -> bool:
+    """模型给的约束是否真在原文里有依据。
+
+    要求「周X」字样出现在原文，且时段词（或该时段对应的区间字样）也出现。
+    判断偏保守：宁可丢掉一条模型猜的约束，也不要凭空塞一条进去 ——
+    凭空塞会让计划凭空空出一段时间，用户会觉得莫名其妙。
+    """
+    wd = _WD_CN.get(c.get("day"))
+    if not wd:
+        return False
+    day_txt = f"周{wd}"
+    if day_txt not in text:
+        return False
+    words = _SLOT_WORDS.get((c.get("start"), c.get("end")), [])
+    if not words:
+        return False
+    if words == ["全天"] or words == ["整天"]:
+        return True                              # 整天只需要「周X」就够
+    return any(w in text for w in words)
 
 
 if __name__ == "__main__":

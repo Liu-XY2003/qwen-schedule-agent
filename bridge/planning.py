@@ -289,10 +289,15 @@ def resolve_time(expr: str | None) -> time | None:
 
 
 # ---------------------------------------------------------------- 转成求解器输入
-def to_planner_inputs(env: dict, today: date | None = None):
+def to_planner_inputs(env: dict, today: date | None = None,
+                      prev: list[dict] | None = None):
     """把抽取信封转成 (tasks, windows)。延迟导入 planner, 避免没装 ortools 时炸。
 
     constraints 里的 keep_free 会从可用时段里挖掉对应区间。
+
+    prev: 上一版计划的 assignments。给了就把同名任务的 pinned_start 设成上一版的
+          开始时间，求解器的稳定性软约束会尽量把它们留在原地 —— 这就是
+          "改一处不动全局" 的实现方式，不需要模型做 diff。
     """
     from planner import DEFAULT_WINDOWS, DayWindow, Task   # 延迟导入
 
@@ -313,6 +318,21 @@ def to_planner_inputs(env: dict, today: date | None = None):
                        else it.get("preferred")),
             splittable=bool(it.get("splittable")),
         ))
+
+    # 按标题把上一版的时间钉住（同名任务只取最早那一块，够用且简单）
+    if prev:
+        pinned: dict[str, str] = {}
+        for a in prev:
+            t = str(a.get("title") or "")
+            if t and t not in pinned:
+                pinned[t] = a.get("start")
+        for tk in tasks:
+            s = pinned.get(tk.title)
+            if s:
+                try:
+                    tk.pinned_start = datetime.fromisoformat(s)
+                except ValueError:
+                    pass
 
     # 把 keep_free 从默认窗口里挖掉
     windows = {d: list(ws) for d, ws in DEFAULT_WINDOWS.items()}
@@ -338,18 +358,20 @@ def to_planner_inputs(env: dict, today: date | None = None):
 
 
 def plan_from_text(text: str, *, llama_url: str | None = None,
-                   today: date | None = None, now: datetime | None = None):
+                   today: date | None = None, now: datetime | None = None,
+                   prev: list[dict] | None = None):
     """一步到位: 文本 → (信封, 计划)。供 /api/plan 与演示使用。
 
-    now: 传了就以它为"当前时刻"，过去的时段一律不可排。
-         不传则用真实当前时间 —— 线上永远不该把任务排到过去。
+    now:  传了就以它为"当前时刻"，过去的时段一律不可排。
+          不传则用真实当前时间 —— 线上永远不该把任务排到过去。
+    prev: 上一版计划的 assignments。给了就尽量把同名任务留在原位（多轮调整）。
     """
     from planner import plan                       # 延迟导入
 
     env = extract(text, llama_url=llama_url)
     if env.get("status") != "ok":
         return env, None
-    tasks, windows = to_planner_inputs(env, today)
+    tasks, windows = to_planner_inputs(env, today, prev=prev)
     res = plan(tasks, [], windows=windows, week_start=None,
                not_before=now or datetime.now())
     return env, res

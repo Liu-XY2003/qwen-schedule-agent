@@ -281,6 +281,14 @@ class ChatIn(BaseModel):
     text: str
 
 
+class PlanIn(BaseModel):
+    text: str
+    # 会话标识: 同一个 session 的连续规划共享"上一版计划"，用于 stability
+    session: str = "default"
+    # keep=True 时，能留的任务尽量留在原位（求解器的 pinned_start 稳定性约束）
+    keep: bool = False
+
+
 @app.middleware("http")
 async def _auth_gate(request: Request, call_next):
     """设了 SCHED_TOKEN 时, 所有 /api/* 都要带令牌。
@@ -337,7 +345,7 @@ def chat(body: ChatIn):
 
 # ---------------------------------------------------------------- 二阶段: 规划
 @app.post("/api/plan")
-def plan_endpoint(body: ChatIn):
+def plan_endpoint(body: PlanIn):
     """杂乱文本 → 待办+约束 → CP-SAT 计划。
 
     与 /api/chat 的区别:
@@ -346,6 +354,10 @@ def plan_endpoint(body: ChatIn):
 
     分工: 模型只做抽取(planning.extract), 排期由 planner.plan 确定性求解。
     模型绝不算日期、绝不排时间 —— 与一阶段"模型不算日期"是同一条原则。
+
+    多轮（keep=True）: 记住上一版计划, 把仍然存在的任务用 pinned_start 锁在原位,
+    只让受影响的任务挪动。这是"改一处不动全局"的实现 —— 不需要模型做 diff,
+    稳定性由求解器的稳定性软约束保证。
     """
     t0 = time.perf_counter()
     try:
@@ -356,32 +368,78 @@ def plan_endpoint(body: ChatIn):
              "hint": "pip install -r bridge/requirements-planner.txt"},
             status_code=503)
 
+    prev = LAST_PLANS.get(body.session, {}).get("assignments") if body.keep else None
+
     try:
-        env, res = plan_from_text(body.text.strip(), llama_url=LLAMA_URL)
+        env, res = plan_from_text(body.text.strip(), llama_url=LLAMA_URL,
+                                  prev=prev)
     except Exception as e:
         return JSONResponse({"error": f"抽取失败: {e}"}, status_code=422)
 
     out = {"envelope": env,
-           "elapsed_ms": round((time.perf_counter() - t0) * 1000)}
+           "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+           "kept_from_prev": bool(prev)}
 
     if res is None:                              # clarify / reject
         out["plan"] = None
         out["message"] = env.get("question") or "这段文字里没有可规划的事项"
         return out
 
+    new_asg = [
+        {"task_id": a.task_id, "title": a.title,
+         "start": a.start.isoformat(), "end": a.end.isoformat(),
+         "chunk": a.chunk}
+        for a in res.assignments
+    ]
     out["plan"] = {
         "feasible": res.feasible,
         "objective": res.objective,
         "solve_ms": res.solve_ms,
         "violations": res.violations,
-        "assignments": [
-            {"task_id": a.task_id, "title": a.title,
-             "start": a.start.isoformat(), "end": a.end.isoformat(),
-             "chunk": a.chunk}
-            for a in res.assignments
-        ],
+        "assignments": new_asg,
+        "diff": _plan_diff(prev or [], new_asg) if prev else None,
+        "prev_count": len(prev or []),
     }
+    if res.feasible:
+        LAST_PLANS[body.session] = {"assignments": new_asg,
+                                    "at": datetime.now().isoformat(timespec="seconds")}
     return out
+
+
+# 会话级：记住上一版计划，用于"保持已排好的不动"
+LAST_PLANS: dict[str, dict] = {}
+
+
+def _plan_diff(prev: list[dict], new: list[dict]) -> dict:
+    """对比两版计划，标出 新增 / 移动 / 不变 / 消失。
+
+    按 (标题, 块号) 配对 —— 标题是模型抽的，可能变，所以对不上的就算"新增+消失"，
+    这本身也是有用的信号（说明抽取结果变了）。
+    """
+    key = lambda a: (a.get("title", ""), a.get("chunk", 0))
+    pmap = {key(a): a for a in prev}
+
+    items = []
+    seen = set()
+    for a in new:
+        k = key(a)
+        seen.add(k)
+        old = pmap.get(k)
+        if old is None:
+            st = "new"
+        elif old.get("start") == a.get("start"):
+            st = "same"
+        else:
+            st = "moved"
+        items.append({"title": a.get("title"), "chunk": a.get("chunk", 0),
+                      "start": a.get("start"), "status": st,
+                      "old_start": old.get("start") if old else None})
+    gone = [{"title": a.get("title"), "chunk": a.get("chunk", 0),
+             "start": a.get("start")} for k, a in pmap.items() if k not in seen]
+    return {"items": items, "gone": gone,
+            "moved": sum(1 for x in items if x["status"] == "moved"),
+            "same": sum(1 for x in items if x["status"] == "same"),
+            "new": sum(1 for x in items if x["status"] == "new")}
 
 
 # ---------------------------------------------------------------- 二阶段: 闭环
@@ -658,6 +716,22 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 #paccept:hover{filter:brightness(1.12)}
 #paccept:disabled{background:var(--chip-bg);color:var(--muted);cursor:not-allowed;filter:none}
 #pundo{margin-left:8px;vertical-align:middle}
+/* 多轮调整: 追加限制 / diff 状态 */
+.planadjust{display:none;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;
+            padding-top:12px;border-top:1px dashed var(--line)}
+.planadjust input{flex:1;min-width:240px;background:var(--bg);border:1px solid var(--line);
+                  border-radius:var(--r-btn);color:var(--fg);padding:8px 12px;
+                  font:inherit;font-size:13.5px}
+.planadjust input:focus{outline:none;border-color:var(--accent)}
+.dline{margin-top:6px;font-size:12.5px;color:var(--muted)}
+.dstat{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11.5px;margin-right:2px}
+.dstat.same{background:color-mix(in srgb,var(--muted) 16%,transparent);color:var(--muted)}
+.dstat.moved{background:color-mix(in srgb,var(--warn) 20%,transparent);color:var(--warn)}
+.dstat.new{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent)}
+.dstat.gone{background:color-mix(in srgb,#d9534f 18%,transparent);color:#d9534f}
+.pitem .pbadge{font-size:11px;padding:1px 6px;border-radius:8px;flex:none}
+.pitem .pbadge.moved{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}
+.pitem .pbadge.new{background:color-mix(in srgb,var(--accent) 22%,transparent);color:var(--accent)}
 .planmeta{font-size:12px;color:var(--muted);margin-bottom:10px}
 .planwarn{font-size:12.5px;color:var(--warn);
           background:color-mix(in srgb,var(--warn) 10%,var(--card));
@@ -703,6 +777,13 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
   </div>
   <div class="result" id="pres"></div>
   <div id="planout"></div>
+  <!-- 多轮调整: 追加一句限制后重排, 已排好的尽量不动 -->
+  <div class="planadjust" id="padjust">
+    <input id="pmore" autocomplete="off"
+      placeholder="再加一句限制，例如：周三下午不行 / 健身不用排了 / 报告可以晚两天"/>
+    <button class="mini" id="pmorego">按新限制重排</button>
+    <span class="planhint">已排好的尽量不动，只挪受影响的</span>
+  </div>
 </div>
 
 <div class="layout">
@@ -996,17 +1077,36 @@ function showPlan(cls, html){
   const r = $("#pres"); r.className = "result show " + cls; r.innerHTML = html;
 }
 
+// ---- 计划列表（可勾选 + 采纳 + 撤销 + 多轮调整）----
+let PLANSEL = null;   // { asg: [...], accepted: [id...], diff: {...} }
+let PLANENV = null;
+let PLAN_TEXT = "";                                  // 本次规划的原始素材
+let PLAN_SESSION = "s" + Math.random().toString(36).slice(2, 10);
+
 async function makePlan(){
   const text = $("#ptext").value.trim();
   if(!text) return;
-  $("#pgo").disabled = true;
-  $("#pgo").innerHTML = '<span class="spin"></span> 规划中';
-  showPlan("warn", "正在抽取待办并求解…");
+  PLAN_TEXT = text;
+  $("#padjust").style.display = "none";
+  await runPlan(text, false, $("#pgo"), "生成计划");
+}
+
+// 多轮: 在原有素材后追加一句限制，重排时已排好的尽量不动
+async function adjustPlan(){
+  const more = $("#pmore").value.trim();
+  if(!more) return;
+  const full = PLAN_TEXT + "；" + more;
+  await runPlan(full, true, $("#pmorego"), "按新限制重排");
+}
+
+async function runPlan(text, keep, btn, label){
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 规划中'; }
+  showPlan("warn", keep ? "正在按新限制重排（已排好的尽量不动）…" : "正在抽取待办并求解…");
   $("#planout").innerHTML = "";
   try{
     const r = await api("/api/plan", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({text})
+      body: JSON.stringify({text, session: PLAN_SESSION, keep})
     });
     const j = await r.json();
     if(!r.ok){
@@ -1025,21 +1125,28 @@ async function makePlan(){
       return;
     }
     const asg = j.plan.assignments || [];
-    PLANSEL = { asg: asg, accepted: [] };
-    showPlan("ok", "已生成 <b>" + asg.length + "</b> 项安排 · 求解 " + j.plan.solve_ms +
-                   "ms · 整体 " + j.elapsed_ms + "ms");
+    PLANSEL = { asg: asg, accepted: [], diff: j.plan.diff || null };
     PLANENV = env;
+    let msg = "已生成 <b>" + asg.length + "</b> 项安排 · 求解 " +
+              j.plan.solve_ms + "ms · 整体 " + j.elapsed_ms + "ms";
+    const d = j.plan.diff;
+    if(d){
+      const parts = [];
+      if(d.same)  parts.push('<span class="dstat same">不变 ' + d.same + '</span>');
+      if(d.moved) parts.push('<span class="dstat moved">移动 ' + d.moved + '</span>');
+      if(d.new)   parts.push('<span class="dstat new">新增 ' + d.new + '</span>');
+      if((d.gone||[]).length) parts.push('<span class="dstat gone">消失 ' + d.gone.length + '</span>');
+      msg += '<div class="dline">与上一版相比：' + parts.join(" ") + '</div>';
+    }
+    showPlan("ok", msg);
+    $("#padjust").style.display = (PLAN_TEXT ? "flex" : "none");
     renderPlan();
   }catch(e){
     showPlan("err", "请求异常：" + esc(e));
   }finally{
-    $("#pgo").disabled = false; $("#pgo").textContent = "生成计划";
+    if(btn){ btn.disabled = false; btn.textContent = label; }
   }
 }
-
-// ---- 计划列表（可勾选 + 采纳 + 撤销）----
-let PLANSEL = null;   // { asg: [...], accepted: [id...] }
-let PLANENV = null;
 
 function pChecked(){
   return [...document.querySelectorAll("#planout input.pk")].filter(x => x.checked).length;
@@ -1072,16 +1179,28 @@ function renderPlan(){
     '<button id="paccept">采纳选中的</button>' +
     '</div>';
 
+  // 多轮调整时，把每条的状态（移动/新增）标出来 —— 这就是"改一处不动全局"的可见证据
+  const dstat = {};
+  if(PLANSEL.diff){
+    for(const it of (PLANSEL.diff.items || [])){
+      dstat[it.title + "#" + (it.chunk||0)] = it.status;
+    }
+  }
+
   for(const d of Object.keys(by).sort()){
     const dt = new Date(d + "T00:00:00");
     html += '<div class="pday"><h3>' + d.slice(5,7) + " 月 " + d.slice(8,10) +
             " 日 星期" + WD[(dt.getDay()+6)%7] + "</h3>";
     for(const x of by[d].sort((p,q)=>p.a.start.localeCompare(q.a.start))){
       const a = x.a;
+      const st = dstat[a.title + "#" + (a.chunk||0)];
+      const badge = st === "moved" ? '<span class="pbadge moved">移动</span>'
+                  : st === "new"   ? '<span class="pbadge new">新增</span>' : "";
       html += '<label class="pitem">' +
         '<input type="checkbox" class="pk" data-idx="' + x.i + '" checked/>' +
         '<span class="pt">' + a.start.slice(11,16) + " – " + a.end.slice(11,16) + '</span>' +
         '<span class="pn">' + esc(a.title) + '</span>' +
+        badge +
         (a.chunk ? '<span class="pc">第 ' + (a.chunk+1) + ' 块</span>' : "") +
         '</label>';
     }
@@ -1161,9 +1280,12 @@ async function undoPlan(){
   }
 }
 $("#pgo").onclick = makePlan;
+$("#pmorego").onclick = adjustPlan;
+$("#pmore").addEventListener("keydown", e=>{ if(e.key === "Enter") adjustPlan(); });
 $("#pclr").onclick = ()=>{
   $("#ptext").value = ""; $("#planout").innerHTML = "";
   $("#pres").className = "result"; $("#pres").innerHTML = "";
+  $("#padjust").style.display = "none";
 };
 
 const now = new Date(); Y = now.getFullYear(); M = now.getMonth(); SEL = iso(now);

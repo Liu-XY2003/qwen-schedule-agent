@@ -107,6 +107,44 @@ MODEL2 = {"status": "ok", "items": [{"title": "实验报告", "duration_min": 60
 rules.augment(MODEL2, "实验报告要四小时")
 eq("augment: 不修改入参", MODEL2["items"][0]["duration_min"], 60)
 
+# ---- 回归: 间隙不能跨标点（会把约束安到无关的星期上 / 丢掉时段）
+eq("★ 跨越逗号误匹配（周四 vs 周二）",
+   rules.find_keep_free("下下周四之前弄完，然后周二上午绝对不要排事"),
+   [{"kind": "keep_free", "weight": "hard", "day": "TU",
+     "start": "08:00", "end": "12:00"}])
+
+eq("★ 跨越全角冒号会丢时段（聊天记录）",
+   rules.find_keep_free("计算机网络，截止这周三 组长：周三晚上别安排任何事"),
+   [{"kind": "keep_free", "weight": "hard", "day": "WE",
+     "start": "19:00", "end": "22:00"}])
+
+
+# ---- 回归: 模型给的约束必须能落地, 否则是编的
+def _aug(cons, text):
+    e = {"status": "ok",
+         "items": [{"title": "读论文", "duration_min": 60}],
+         "constraints": cons}
+    return rules.augment(e, text)["constraints"]
+
+
+eq("★ 凭空编的约束会被丢掉",
+   _aug([{"kind": "keep_free", "weight": "hard", "day": "WE",
+          "start": "08:00", "end": "12:00"}],
+        "读论文一小时"),
+   [])
+eq("原文里有依据的模型约束会保留",
+   _aug([{"kind": "keep_free", "weight": "hard", "day": "WE",
+          "start": "08:00", "end": "12:00"}],
+        "周三上午别排东西，读论文一小时"),
+   [{"kind": "keep_free", "weight": "hard", "day": "WE",
+     "start": "08:00", "end": "12:00"}])
+eq("规则抽到约束时以规则为准",
+   _aug([{"kind": "keep_free", "weight": "soft", "day": "MO",
+          "start": "00:00", "end": "23:59"}],
+        "周三上午别排东西"),
+   [{"kind": "keep_free", "weight": "hard", "day": "WE",
+     "start": "08:00", "end": "12:00"}])
+
 print()
 if FAILS:
     print(f"失败 {len(FAILS)}/{CHECKS}: {FAILS}")
