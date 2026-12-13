@@ -3,18 +3,22 @@
 # 这些包体积很大 (torch 单独就 2-3GB), 所以**不放进 bridge/requirements.txt**,
 # 免得只想跑推理的人被迫下载。
 #
-# 装法 (建议用独立虚拟环境):
+# 装法：直接用 pod/gpu_bootstrap_planning.sh 会自动装好（建独立 venv + 清华镜像）。
+# 手动装：
 #   python -m venv .venv && . .venv/bin/activate
-#   pip install -r pod/requirements-train.txt
+#   pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r pod/requirements-train.txt
 #
-# ⚠️ 版本没有精确 pin 到补丁号。训练本身对版本不敏感, 但有两点是硬要求:
-#   1. torch 需要 CUDA 版 (默认 pip 源装的是 CPU 版, 训练会慢到不可用)
-#   2. 显存吃紧时用 `--batch 4 --accum 4`; 8 会 OOM
+# ⚠️ 三条硬要求:
+#   1. torch 需要 CUDA 版 (默认 pip 源装的是 CPU 版, 训练会慢到不可用)。
+#      租来的 GPU 镜像一般已自带 CUDA torch，装完先看一眼 torch.cuda.is_available()。
+#   2. transformers 必须 **>= 4.51** —— Qwen3 是 4.51 才加入的。
+#      用 4.44 会报 "model type qwen3 not recognized"，这一步踩过。
+#   3. 显存吃紧时用 `--batch 4 --accum 4`; 8 会 OOM
 #      原因: logits 张量是 batch × seq × vocab = 8×270×151936×4B ≈ 1.3GB
 #      详见 docs/training-hardware-reality.md
 
 torch>=2.1
-transformers>=4.44
+transformers>=4.51
 peft>=0.11
 trl>=0.9
 datasets>=2.19
@@ -26,3 +30,6 @@ gguf>=0.9
 
 # 数据集生成时校验标签
 jsonschema>=4.20
+
+# 下基座用（国内直连 ModelScope 比 HF 快得多）
+modelscope>=1.15
