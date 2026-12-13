@@ -130,7 +130,16 @@ if [ ! -x "$PY" ]; then
     fi
   fi
 fi
-"$PY" -m pip install -q -U pip setuptools wheel $PIP_MIRROR
+# ★ 有的精简镜像建出来的 venv 是**空的**（没有 pip），
+#   直接 `python -m pip` 会报 "No module named pip"。先 ensurepip 补上。
+if ! "$PY" -m pip --version >/dev/null 2>&1; then
+  echo "  venv 里没有 pip，用 ensurepip 补上"
+  "$PY" -m ensurepip --upgrade >/dev/null 2>&1 || true
+fi
+if ! "$PY" -m pip --version >/dev/null 2>&1; then
+  die "venv 里没有 pip 且 ensurepip 也失败了 —— 手动建环境: python3 -m venv \$HOME/plan-train/venv"
+fi
+"$PY" -m pip install -q -U pip setuptools wheel $PIP_MIRROR || die "升级 pip 失败"
 echo "  pip $("$PY" -m pip --version | awk '{print $2}')"
 
 say "3. 装训练依赖"
