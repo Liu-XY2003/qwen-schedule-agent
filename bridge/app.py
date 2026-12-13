@@ -384,6 +384,77 @@ def plan_endpoint(body: ChatIn):
     return out
 
 
+# ---------------------------------------------------------------- 二阶段: 闭环
+# 光生成计划没用 —— 用户看完得能"采纳"，把它们真正写进日历，并且能撤销。
+# 没有这一步，规划功能就是条死路。
+EVENT_MODULES = ("class", "exam", "meeting", "assignment", "alarm", "reminder", "memo")
+
+
+class PlanItemIn(BaseModel):
+    title: str
+    start: str            # ISO datetime
+    end: str              # ISO datetime
+    module: str = "assignment"
+    notes: str | None = None
+
+
+class PlanAcceptIn(BaseModel):
+    items: list[PlanItemIn]
+
+
+class PlanUndoIn(BaseModel):
+    ids: list[int]
+
+
+@app.post("/api/plan/accept")
+def plan_accept(body: PlanAcceptIn):
+    """把选中的计划条目写进日历。
+
+    撤销信息由前端持有（返回的 ids），服务端不留状态 —— 少一处不一致的来源。
+    """
+    if not body.items:
+        return JSONResponse({"error": "没有选中任何安排"}, status_code=400)
+    if len(body.items) > 50:
+        return JSONResponse({"error": "一次最多采纳 50 条"}, status_code=400)
+
+    now = datetime.now().isoformat(timespec="seconds")
+    ids: list[int] = []
+    errors: list[dict] = []
+    for it in body.items:
+        try:
+            s = datetime.fromisoformat(it.start)
+            e = datetime.fromisoformat(it.end)
+        except ValueError:
+            errors.append({"title": it.title, "error": "时间格式不对"})
+            continue
+        dur = int((e - s).total_seconds() // 60)
+        if dur <= 0:
+            errors.append({"title": it.title, "error": "结束早于开始"})
+            continue
+        mod = it.module if it.module in EVENT_MODULES else "assignment"
+        ids.append(STORE.insert({
+            "module": mod, "action": "add",
+            "title": (it.title or "未命名")[:60],
+            "start_ts": s.isoformat(timespec="seconds"),
+            "duration_min": dur, "remind_before_min": None,
+            "location": None, "priority": "normal",
+            "notes": it.notes, "ambiguous": 0, "raw_when": None,
+            "created_at": now,
+        }))
+    return {"ok": not errors, "ids": ids, "accepted": len(ids), "errors": errors}
+
+
+@app.post("/api/plan/undo")
+def plan_undo(body: PlanUndoIn):
+    """撤销上一次采纳：按 id 删除。只删传进来的 id，绝不碰别的日程。"""
+    ids = [i for i in body.ids if isinstance(i, int)]
+    if not ids:
+        return {"ok": True, "deleted": 0}
+    ph = ",".join("?" * len(ids))
+    n = STORE.execute(f"DELETE FROM events WHERE id IN ({ph})", tuple(ids))
+    return {"ok": True, "deleted": n}
+
+
 @app.get("/api/events")
 def events():
     rows = STORE.fetch(
@@ -564,13 +635,29 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 #pgo:disabled{background:var(--chip-bg);color:var(--muted);cursor:not-allowed;filter:none}
 .pday{margin-bottom:14px}
 .pday h3{font-size:13px;margin:0 0 7px;color:var(--muted);font-weight:600}
-.pitem{display:flex;gap:10px;align-items:baseline;
+.pitem{display:flex;gap:10px;align-items:baseline;cursor:pointer;
        background:color-mix(in srgb,var(--accent) 7%,var(--card2));
        border-left:var(--ev-bar) solid var(--accent);
        border-radius:8px;padding:8px 11px;margin-bottom:6px;font-size:13.5px}
+.pitem:hover{background:color-mix(in srgb,var(--accent) 13%,var(--card2))}
+.pitem:has(input.pk:not(:checked)){opacity:.45;border-left-color:var(--line)}
+.pitem .pk{accent-color:var(--accent);width:15px;height:15px;flex:none;
+           align-self:center;margin:0;cursor:pointer}
 .pitem .pt{color:var(--accent);font-variant-numeric:tabular-nums;font-size:12.5px;min-width:100px}
 .pitem .pn{flex:1}
 .pitem .pc{font-size:11px;color:var(--muted)}
+/* 计划工具栏: 全选/全不选/反选 + 采纳 */
+.plantools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.pcount{font-size:12.5px;color:var(--muted)}
+.mini{background:var(--chip-bg);color:var(--fg);border:1px solid var(--line);
+      border-radius:var(--r-btn);padding:5px 11px;font:inherit;font-size:12.5px;cursor:pointer}
+.mini:hover{border-color:var(--accent);color:var(--accent)}
+#paccept{background:var(--accent);color:var(--on-accent);border:none;
+         border-radius:var(--r-btn);padding:7px 15px;font:inherit;font-size:13px;
+         font-weight:600;cursor:pointer;margin-left:auto}
+#paccept:hover{filter:brightness(1.12)}
+#paccept:disabled{background:var(--chip-bg);color:var(--muted);cursor:not-allowed;filter:none}
+#pundo{margin-left:8px;vertical-align:middle}
 .planmeta{font-size:12px;color:var(--muted);margin-bottom:10px}
 .planwarn{font-size:12.5px;color:var(--warn);
           background:color-mix(in srgb,var(--warn) 10%,var(--card));
@@ -937,35 +1024,140 @@ async function makePlan(){
       showPlan("err", "<b>排不出来</b>" + (vs ? "<br>" + vs : ""));
       return;
     }
-    const n = (j.plan.assignments || []).length;
-    showPlan("ok", "已生成 <b>" + n + "</b> 项安排 · 求解 " + j.plan.solve_ms +
+    const asg = j.plan.assignments || [];
+    PLANSEL = { asg: asg, accepted: [] };
+    showPlan("ok", "已生成 <b>" + asg.length + "</b> 项安排 · 求解 " + j.plan.solve_ms +
                    "ms · 整体 " + j.elapsed_ms + "ms");
-
-    const by = {};
-    for(const a of (j.plan.assignments || [])){
-      (by[a.start.slice(0,10)] = by[a.start.slice(0,10)] || []).push(a);
-    }
-    let html = "";
-    for(const d of Object.keys(by).sort()){
-      const dt = new Date(d + "T00:00:00");
-      html += '<div class="pday"><h3>' + d.slice(5,7) + " 月 " + d.slice(8,10) +
-              " 日 星期" + WD[(dt.getDay()+6)%7] + "</h3>";
-      for(const a of by[d].sort((x,y)=>x.start.localeCompare(y.start))){
-        html += '<div class="pitem"><span class="pt">' + a.start.slice(11,16) +
-                " – " + a.end.slice(11,16) + '</span><span class="pn">' +
-                esc(a.title) + "</span>" +
-                (a.chunk ? '<span class="pc">第 ' + (a.chunk+1) + " 块</span>" : "") +
-                "</div>";
-      }
-      html += "</div>";
-    }
-    html += '<details class="envbox"><summary>抽取到的约束（点开看模型到底抽了什么）</summary>' +
-            "<pre>" + esc(JSON.stringify(env, null, 2)) + "</pre></details>";
-    $("#planout").innerHTML = html;
+    PLANENV = env;
+    renderPlan();
   }catch(e){
     showPlan("err", "请求异常：" + esc(e));
   }finally{
     $("#pgo").disabled = false; $("#pgo").textContent = "生成计划";
+  }
+}
+
+// ---- 计划列表（可勾选 + 采纳 + 撤销）----
+let PLANSEL = null;   // { asg: [...], accepted: [id...] }
+let PLANENV = null;
+
+function pChecked(){
+  return [...document.querySelectorAll("#planout input.pk")].filter(x => x.checked).length;
+}
+
+function pRefreshCount(){
+  const el = $("#pkcount");
+  if(!el) return;
+  const total = PLANSEL ? PLANSEL.asg.length : 0;
+  el.textContent = "已选 " + pChecked() + " / " + total + " 条";
+  const btn = $("#paccept");
+  if(btn){
+    btn.disabled = pChecked() === 0;
+    btn.textContent = pChecked() ? ("采纳选中的 " + pChecked() + " 条") : "采纳选中的";
+  }
+}
+
+function renderPlan(){
+  if(!PLANSEL) return;
+  const by = {};
+  PLANSEL.asg.forEach((a, i) => {
+    (by[a.start.slice(0,10)] = by[a.start.slice(0,10)] || []).push({a, i});
+  });
+
+  let html = '<div class="plantools">' +
+    '<button class="mini" data-pk="all">全选</button>' +
+    '<button class="mini" data-pk="none">全不选</button>' +
+    '<button class="mini" data-pk="inv">反选</button>' +
+    '<span class="pcount" id="pkcount"></span>' +
+    '<button id="paccept">采纳选中的</button>' +
+    '</div>';
+
+  for(const d of Object.keys(by).sort()){
+    const dt = new Date(d + "T00:00:00");
+    html += '<div class="pday"><h3>' + d.slice(5,7) + " 月 " + d.slice(8,10) +
+            " 日 星期" + WD[(dt.getDay()+6)%7] + "</h3>";
+    for(const x of by[d].sort((p,q)=>p.a.start.localeCompare(q.a.start))){
+      const a = x.a;
+      html += '<label class="pitem">' +
+        '<input type="checkbox" class="pk" data-idx="' + x.i + '" checked/>' +
+        '<span class="pt">' + a.start.slice(11,16) + " – " + a.end.slice(11,16) + '</span>' +
+        '<span class="pn">' + esc(a.title) + '</span>' +
+        (a.chunk ? '<span class="pc">第 ' + (a.chunk+1) + ' 块</span>' : "") +
+        '</label>';
+    }
+    html += "</div>";
+  }
+  html += '<details class="envbox"><summary>抽取到的约束（点开看模型到底抽了什么）</summary>' +
+          "<pre>" + esc(JSON.stringify(PLANENV, null, 2)) + "</pre></details>";
+  $("#planout").innerHTML = html;
+
+  $("#planout").querySelectorAll("input.pk")
+    .forEach(cb => cb.addEventListener("change", pRefreshCount));
+  $("#planout").querySelectorAll("[data-pk]").forEach(b => {
+    b.addEventListener("click", () => {
+      const mode = b.dataset.pk;
+      $("#planout").querySelectorAll("input.pk").forEach(cb => {
+        if(mode === "all") cb.checked = true;
+        else if(mode === "none") cb.checked = false;
+        else cb.checked = !cb.checked;
+      });
+      pRefreshCount();
+    });
+  });
+  $("#paccept").addEventListener("click", acceptPlan);
+  pRefreshCount();
+}
+
+async function acceptPlan(){
+  if(!PLANSEL) return;
+  const picked = [...document.querySelectorAll("#planout input.pk")]
+    .filter(cb => cb.checked)
+    .map(cb => PLANSEL.asg[+cb.dataset.idx]);
+  if(!picked.length) return;
+
+  const btn = $("#paccept");
+  btn.disabled = true; btn.textContent = "写入中…";
+  try{
+    const items = picked.map(a => ({
+      title: a.title,
+      start: a.start,
+      end:   a.end,
+      module: "assignment",
+      notes: "由计划生成" + (a.chunk ? "，第 " + (a.chunk+1) + " 块" : "")
+    }));
+    const r = await api("/api/plan/accept", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({items})
+    });
+    const j = await r.json();
+    if(!r.ok){ showPlan("err", "写入失败：" + esc(j.error || ("HTTP " + r.status))); return; }
+    PLANSEL.accepted = j.ids || [];
+    const err = (j.errors || []).length;
+    showPlan(err ? "warn" : "ok",
+      "已采纳 <b>" + j.accepted + "</b> 条到日历" +
+      (err ? "（" + err + " 条失败）" : "") +
+      ' &nbsp;<button class="mini" id="pundo">撤销</button>');
+    $("#pundo").addEventListener("click", undoPlan);
+    $("#planout").innerHTML = "";
+    loadEvents();
+  }catch(e){
+    showPlan("err", "请求异常：" + esc(e));
+  }
+}
+
+async function undoPlan(){
+  if(!PLANSEL || !PLANSEL.accepted.length) return;
+  try{
+    const r = await api("/api/plan/undo", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ids: PLANSEL.accepted})
+    });
+    const j = await r.json();
+    showPlan("ok", "已撤销，删除了 <b>" + (j.deleted || 0) + "</b> 条");
+    PLANSEL.accepted = [];
+    loadEvents();
+  }catch(e){
+    showPlan("err", "撤销失败：" + esc(e));
   }
 }
 $("#pgo").onclick = makePlan;

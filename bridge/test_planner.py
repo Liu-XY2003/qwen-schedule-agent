@@ -164,6 +164,57 @@ if r.feasible:
        r.assignments[0].start == pinned,
        f"实际 {r.assignments[0].start}")
 
+# ---------------------------------------------------------------- 11. 不往过去排
+# ★ 这条是实测发现的真 bug: 周三调用时计划把任务排到了本周一、周二（已过去）。
+#   修法是把"当前时刻之前"整段封死。
+now_midweek = T(2, 15)          # 周三 15:00
+r = plan([Task("a", "任务A", 60), Task("b", "任务B", 60)],
+         week_start=WS, not_before=now_midweek)
+ok("带 not_before 时可行", r.feasible)
+if r.feasible:
+    earliest = min(a.start for a in r.assignments)
+    ok("★ 不会把任务排到过去", earliest >= now_midweek,
+       f"最早 {earliest} < now {now_midweek}")
+
+# 不传 not_before 时保持旧行为（可复现，测试用）
+r = plan([Task("a", "任务A", 60)], week_start=WS)
+ok("不传 not_before 时不截断", r.feasible and r.assignments[0].start >= WS)
+
+# not_before 落在周末深夜 -> 只剩很少时间, 应当仍然可行或明确不可行, 不能排到过去
+late = T(6, 22)                 # 周日 22:00
+r = plan([Task("a", "小任务", 30)], week_start=WS, not_before=late)
+ok("周日深夜仍给出结果", isinstance(r.feasible, bool))
+if r.feasible:
+    ok("周日深夜排的时间也不在过去", r.assignments[0].start >= late,
+       f"{r.assignments[0].start}")
+
+# ---------------------------------------------------------------- 12. 起始日不是周一
+# 默认起点改成"今天"之后, 星期窗口必须按真实星期几取, 不能按距起始日的偏移。
+# 若错了, 从周日开始排会用到"周一"的窗口规则。
+SUNDAY = datetime(2026, 11, 8)   # 周日
+r = plan([Task("a", "周日任务", 60)], week_start=SUNDAY)
+ok("从周日开始也能排", r.feasible)
+if r.feasible:
+    a = r.assignments[0]
+    ok("周日排出来的确实是周日", a.start.date() == SUNDAY.date(),
+       f"{a.start}")
+    # 周日窗口是 09:00-12:00 / 14:00-21:00
+    sod = a.start.hour * 60 + a.start.minute
+    ok("用的是周日的时间窗口（不是周一的 8 点起）",
+       sod >= 9 * 60, f"开始于 {a.start:%H:%M}")
+
+# ---------------------------------------------------------------- 13. 默认起点
+# ★ 这一条是被线上打脸才补的: 前面所有用例都显式传了 week_start,
+#   于是"不传 week_start"的分支（里面用了 date.today()）从没被执行到,
+#   直到真跑 /api/plan 才报 NameError: name 'date' is not defined。
+r = plan([Task("a", "默认起点任务", 60)], not_before=datetime.now())
+ok("不传 week_start 也能跑通", r.feasible)
+if r.feasible:
+    from datetime import datetime as _dt
+    ok("默认起点不排到过去",
+       r.assignments[0].start >= _dt.now().replace(second=0, microsecond=0),
+       f"{r.assignments[0].start}")
+
 print()
 if FAILS:
     print(f"失败 {len(FAILS)}/{CHECKS}: {FAILS}")

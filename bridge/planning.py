@@ -338,15 +338,20 @@ def to_planner_inputs(env: dict, today: date | None = None):
 
 
 def plan_from_text(text: str, *, llama_url: str | None = None,
-                   today: date | None = None):
-    """一步到位: 文本 → (信封, 计划)。供 /api/plan 与演示使用。"""
+                   today: date | None = None, now: datetime | None = None):
+    """一步到位: 文本 → (信封, 计划)。供 /api/plan 与演示使用。
+
+    now: 传了就以它为"当前时刻"，过去的时段一律不可排。
+         不传则用真实当前时间 —— 线上永远不该把任务排到过去。
+    """
     from planner import plan                       # 延迟导入
 
     env = extract(text, llama_url=llama_url)
     if env.get("status") != "ok":
         return env, None
     tasks, windows = to_planner_inputs(env, today)
-    res = plan(tasks, [], windows=windows, week_start=None)
+    res = plan(tasks, [], windows=windows, week_start=None,
+               not_before=now or datetime.now())
     return env, res
 
 

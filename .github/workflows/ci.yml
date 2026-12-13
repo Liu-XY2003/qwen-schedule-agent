@@ -71,6 +71,12 @@ jobs:
         working-directory: bridge
         run: python test_theme_consistency.py
 
+      # 计划采纳/撤销是二阶段唯一会改动用户真实数据的入口, 写错就是往日历里塞脏数据
+      # 或者撤销时误删别人的日程。必须能回归。
+      - name: 计划采纳 / 撤销（起临时 uvicorn + 临时库）
+        working-directory: bridge
+        run: python test_plan_accept.py
+
   # ---------------------------------------------------------------- 规划求解器
   planner:
     name: 规划求解器 (CP-SAT)

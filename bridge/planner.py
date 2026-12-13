@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Iterable, Sequence
 
 from ortools.sat.python import cp_model
@@ -145,6 +145,7 @@ def plan(
     fixed: Sequence[FixedEvent] = (),
     *,
     week_start: datetime | None = None,
+    not_before: datetime | None = None,
     windows: dict[int, list[DayWindow]] | None = None,
     daily_load_cap_min: int = 8 * 60,
     daily_comfort_min: int = 4 * 60,
@@ -153,22 +154,31 @@ def plan(
     max_seconds: float = 5.0,
     explain: bool = True,
 ) -> PlanResult:
-    """求解一周计划。
+    """求解未来 7 天的计划。
 
-    week_start   不传则取"今天所在周的周一 00:00"
+    week_start   计划从哪天的 00:00 开始算。不传则取**今天**（不是本周一）。
+                 ★ 早先的实现固定从"本周一"起算，导致周三调用时会把任务排到
+                 周一、周二 —— 已经过去的日期。所以默认改成今天。
+    not_before   这个时刻之前的区间一律不可用。传 datetime.now() 就得到
+                 "从现在开始排"。不传则不截断（单元测试用固定日期，需要可复现）。
     buffer_min   固定日程前后预留的缓冲（通勤/准备），任务不得落进这段
     """
-    ws = _monday_of(week_start or datetime.now())
+    base = week_start or datetime.combine(date.today(), time(0, 0))
+    base = datetime.combine(base.date(), time(0, 0))     # 对齐到当天 00:00
     windows = windows or DEFAULT_WINDOWS
 
-    res = _solve(tasks, fixed, ws, windows, daily_load_cap_min, daily_comfort_min,
-                 buffer_min, weights, max_seconds, soften=False)
+    cut = 0
+    if not_before is not None:
+        cut = max(0, min(MIN_PER_WEEK, _minutes(not_before, base)))
+
+    res = _solve(tasks, fixed, base, cut, windows, daily_load_cap_min,
+                 daily_comfort_min, buffer_min, weights, max_seconds, soften=False)
     if res.feasible or not explain:
         return res
 
     # 不可行 -> 软化硬约束重解, 找出是哪几条在打架
-    soft = _solve(tasks, fixed, ws, windows, daily_load_cap_min, daily_comfort_min,
-                  buffer_min, weights, max_seconds, soften=True)
+    soft = _solve(tasks, fixed, base, cut, windows, daily_load_cap_min,
+                  daily_comfort_min, buffer_min, weights, max_seconds, soften=True)
     res.violations = soft.violations
     res.note = "无可行解；以下是与之冲突的约束"
     return res
@@ -187,7 +197,7 @@ def _dt_from_min(m: int, ws: datetime) -> datetime:
     return ws + timedelta(minutes=int(m))
 
 
-def _solve(tasks, fixed, ws, windows, load_cap, comfort, buffer_min, w: Weights,
+def _solve(tasks, fixed, ws, cut, windows, load_cap, comfort, buffer_min, w: Weights,
            max_seconds, *, soften: bool):
     import time as _t
     t0 = _t.perf_counter()
@@ -195,20 +205,30 @@ def _solve(tasks, fixed, ws, windows, load_cap, comfort, buffer_min, w: Weights,
     model = cp_model.CpModel()
     chunks = _expand(tasks)
 
-    # ---- 阻塞区间: 不可用时段 + 固定日程
-    blocked: list = []
+    # ---- 阻塞区间: 过去时段 + 不可用时段 + 固定日程
+    # 先收集成 (start, end, name)，最后统一合并 —— 这三类天然会互相覆盖，
+    # 而 NoOverlap 要求区间两两不重叠（详见 _merge_intervals 的说明）。
+    raw: list[tuple[int, int, str]] = []
+
+    # 过去的时段一律封死。没有这条, 周三调用会把任务排到本周一、二（已过去）。
+    if cut > 0:
+        raw.append((0, cut, "past"))
+
     for day in range(7):
-        avail = sorted(windows.get(day, []), key=lambda x: x.start_min)
+        # ★ 窗口按**真实星期几**取, 不是按"距起始日的第几天"。
+        #   起始日可以不是周一（默认就是今天）, 用 day 下标去索引会错位。
+        wd = (ws + timedelta(days=day)).weekday()
+        avail = sorted(windows.get(wd, []), key=lambda x: x.start_min)
         cursor = 0
         for win in avail:
             if win.start_min > cursor:
-                blocked.append(_fixed_interval(model, day * MIN_PER_DAY + cursor,
-                                               day * MIN_PER_DAY + win.start_min,
-                                               f"off_{day}_{cursor}"))
+                raw.append((day * MIN_PER_DAY + cursor,
+                            day * MIN_PER_DAY + win.start_min,
+                            f"off_{day}_{cursor}"))
             cursor = max(cursor, win.end_min)
         if cursor < MIN_PER_DAY:
-            blocked.append(_fixed_interval(model, day * MIN_PER_DAY + cursor,
-                                           (day + 1) * MIN_PER_DAY, f"off_{day}_tail"))
+            raw.append((day * MIN_PER_DAY + cursor,
+                        (day + 1) * MIN_PER_DAY, f"off_{day}_tail"))
     for ev in fixed:
         s = _minutes(ev.start, ws)
         e = _minutes(ev.end, ws)
@@ -217,7 +237,10 @@ def _solve(tasks, fixed, ws, windows, load_cap, comfort, buffer_min, w: Weights,
         # 前后各留 buffer_min 的缓冲（通勤/准备），任务不得落进这段
         s = max(0, s - buffer_min)
         e = min(MIN_PER_WEEK, e + buffer_min)
-        blocked.append(_fixed_interval(model, s, e, f"fixed_{ev.id}"))
+        if e > s:
+            raw.append((s, e, f"fixed_{ev.id}"))
+
+    blocked = [_fixed_interval(model, s, e, n) for s, e, n in _merge_intervals(raw)]
 
     # ---- 任务区间
     intervals = list(blocked)
@@ -408,6 +431,29 @@ def _fixed_interval(model, s: int, e: int, name: str):
     sz = e - s
     en = model.NewConstant(e)
     return model.NewIntervalVar(st, sz, en, name)
+
+
+def _merge_intervals(items):
+    """把 (start, end, name) 合并成两两不重叠的区间。
+
+    ★ 必须合并。NoOverlap 要求**所有**区间两两不重叠，而"过去时段"、"每天的空闲
+    时段"、"固定日程"这三类天然会互相覆盖：
+      · 过去时段 [0, 周三15:00) 盖住周一、周二整天
+      · 一个 07:00-09:00 的固定日程会同时压住"夜间空闲"和"上午之前"两段
+    不合并的话模型直接不可行 —— 实测就是这么炸的。
+    """
+    if not items:
+        return []
+    items = sorted(items, key=lambda x: (x[0], x[1]))
+    out = [list(items[0])]
+    for s, e, name in items[1:]:
+        if s <= out[-1][1]:                      # 重叠或相接 -> 合并
+            if e > out[-1][1]:
+                out[-1][1] = e
+                out[-1][2] = out[-1][2] + "+" + name
+        else:
+            out.append([s, e, name])
+    return [(s, e, n) for s, e, n in out]
 
 
 # ---------------------------------------------------------------- 演示
