@@ -32,7 +32,11 @@ param(
     [string]$RepoUrl = 'https://github.com/Liu-XY2003/qwen-schedule-agent.git'
 )
 
-$ErrorActionPreference = 'Stop'
+# ★ 必须用 Continue 而不是 Stop。
+#   PowerShell 5.1 里，原生命令（ssh/git/scp）往 stderr 写任何东西 —— 包括
+#   "Cloning into 'xxx'..." 这种正常进度 —— 在 ErrorActionPreference=Stop 下
+#   都会被当成终止性错误抛出。所以这里用 Continue，靠显式检查 $LASTEXITCODE 判成败。
+$ErrorActionPreference = 'Continue'
 
 $sshArg = @(
     '-p', "$Port",

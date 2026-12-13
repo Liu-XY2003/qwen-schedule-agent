@@ -107,10 +107,27 @@ if [ -x "$PY" ] && [ "$HAVE_CUDA_TORCH" = "1" ]; then
 fi
 
 if [ ! -x "$PY" ]; then
-  if [ "$HAVE_CUDA_TORCH" = "1" ]; then
-    "$SYS_PY" -m venv --system-site-packages "$VENV" || die "建 venv 失败（可能需要 apt install python3-venv）"
-  else
-    "$SYS_PY" -m venv "$VENV" || die "建 venv 失败（可能需要 apt install python3-venv）"
+  make_venv() {
+    if [ "$HAVE_CUDA_TORCH" = "1" ]; then
+      "$SYS_PY" -m venv --system-site-packages "$VENV"
+    else
+      "$SYS_PY" -m venv "$VENV"
+    fi
+  }
+  if ! make_venv; then
+    # 很多精简镜像没装 ensurepip（报 "ensurepip is not available"）。
+    # 补上 python3-venv 再建一次。
+    echo "  建 venv 失败（多半缺 ensurepip），尝试安装 python3-venv"
+    rm -rf "$VENV"
+    apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv >/dev/null 2>&1 || true
+    # 有些镜像要装带版本号的包名
+    if ! make_venv; then
+      PYVER=$(python3 -c 'import sys;print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "python${PYVER}-venv" >/dev/null 2>&1 || true
+      rm -rf "$VENV"
+      make_venv || die "建 venv 失败。手动执行: apt install python3-venv"
+    fi
   fi
 fi
 "$PY" -m pip install -q -U pip setuptools wheel $PIP_MIRROR
