@@ -26,7 +26,10 @@ $LlamaDir = "$Root\bench\llama"
 $LocalDir = "$Root\local"
 $BridgeDir = "$Root\bridge"        # ★ 源码唯一位置
 $Model    = "$Root\backup\sched-backup\model\qwen3-0.6b-sched-v4-$Quant.gguf"
+# 二阶段的规划模型（微调后的 4B）。不存在就跳过，不影响一阶段。
+$PlanModel = "$Root\backup\sched-backup\model\sched-plan-4b-Q4_K_M.gguf"
 $LlamaPort = 18080
+$PlanPort  = 18999
 $AppPort   = 8800
 $LogFile   = "$LocalDir\supervisor.log"
 $LockFile  = "$LocalDir\.supervisor.lock"
@@ -155,6 +158,38 @@ function Start-Llama {
     return $false
 }
 
+function Start-Plan {
+    # 二阶段的"规划抽取"模型（微调后的 4B），和上面的 0.6B 分工不同：
+    #   0.6B (:$LlamaPort)  -> /api/chat  单条命令抽取（一阶段，微调过 schedule_command）
+    #   4B   (:$PlanPort)   -> /api/plan  一段素材抽成待办+约束（二阶段，微调过 planning_request）
+    # 模型不存在就安静跳过 —— 没训过的机器上 /api/plan 会退回用 0.6B（效果差但可用）。
+    if (-not (Test-Path $PlanModel)) { return $true }
+    if (Get-PortPid $PlanPort) { return $true }
+    if (-not (Test-Path "$LlamaDir\llama-server.exe")) { return $false }
+
+    Write-Log "启动规划模型 (:$PlanPort, $(Split-Path $PlanModel -Leaf))"
+    $outLog = "$LocalDir\llama-plan.log"
+    $errLog = "$LocalDir\llama-plan.err.log"
+    Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath "$LlamaDir\llama-server.exe" `
+        -ArgumentList @('-m', $PlanModel, '-ngl', '99', '-c', '8192',
+                        '--host', '127.0.0.1', '--port', "$PlanPort",
+                        '--jinja', '-np', '1', '--reasoning', 'off') `
+        -WorkingDirectory $LlamaDir -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    Write-Log "  pid=$($p.Id)"
+
+    for ($i = 0; $i -lt 90; $i++) {
+        Start-Sleep -Seconds 1
+        if (Test-Http "http://127.0.0.1:$PlanPort/health") {
+            Write-Log "  规划模型就绪 ($($i+1)s)"; return $true
+        }
+        if ($p.HasExited) { Write-Log "  规划模型启动即退出, 见 $errLog" 'ERROR'; return $false }
+    }
+    Write-Log "  规划模型超时未就绪" 'ERROR'
+    return $false
+}
+
 function Start-App {
     if (Get-PortPid $AppPort) { return $true }
     if (-not $PythonExe) {
@@ -171,6 +206,13 @@ function Start-App {
     #   出现"代码改了但线上没变"的假象 —— 实测已经分叉过一次。
     #   数据库留在 local/ 下, 通过 SCHED_DB 指定。
     $env:SCHED_DB = "$LocalDir\schedule.db"
+    # 告诉 App 用哪个模型做规划抽取。规划模型没起时退回主模型（效果差但不至于不可用）。
+    if (Test-Path $PlanModel) {
+        $env:SCHED_PLAN_LLAMA_URL = "http://127.0.0.1:$PlanPort"
+    } else {
+        $env:SCHED_PLAN_LLAMA_URL = "http://127.0.0.1:$LlamaPort"
+    }
+    Write-Log "  规划模型: $env:SCHED_PLAN_LLAMA_URL"
     $p = Start-Process -FilePath $PythonExe `
         -ArgumentList @('-m', 'uvicorn', 'app:app', '--app-dir', $BridgeDir,
                         '--host', '0.0.0.0', '--port', "$AppPort") `
@@ -235,6 +277,8 @@ Write-Log "python: $(if($PythonExe){$PythonExe}else{'❌ 未找到可用解释�
 if (-not $PythonExe) { Write-Log "App 将无法启动, 请检查 Python 环境" 'ERROR' }
 
 if (-not (Start-Llama)) { Write-Log "首次启动 llama-server 失败" 'ERROR' }
+# 规划模型要在 App 之前起好，App 启动时才会把 SCHED_PLAN_LLAMA_URL 指对
+if (-not (Start-Plan))  { Write-Log "规划模型未就绪（/api/plan 会退回主模型）" 'WARN' }
 if (-not (Start-App))   { Write-Log "首次启动 App 失败" 'ERROR' }
 
 if ($Once) {
@@ -244,6 +288,7 @@ if ($Once) {
 }
 
 $llamaFails = 0
+$planFails = 0
 $appFails = 0
 try {
     while ($true) {
@@ -259,6 +304,18 @@ try {
             if ($llamaFails -gt 3) { Start-Sleep -Seconds ([Math]::Min(60, $llamaFails * 10)) }
             if (Start-Llama) { $llamaFails = 0 }
         } else { $llamaFails = 0 }
+
+        # --- 规划模型（存在才管）---
+        if (Test-Path $PlanModel) {
+            $ph = Test-Http "http://127.0.0.1:$PlanPort/health"
+            if (-not $ph) {
+                $planFails++
+                Write-Log "规划模型无响应 (第 $planFails 次)" 'WARN'
+                Stop-Port $PlanPort '无响应' | Out-Null
+                if ($planFails -gt 3) { Start-Sleep -Seconds ([Math]::Min(60, $planFails * 10)) }
+                if (Start-Plan) { $planFails = 0 }
+            } else { $planFails = 0 }
+        }
 
         # --- app ---
         $ah = Test-Http "http://127.0.0.1:$AppPort/api/health"

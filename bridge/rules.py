@@ -65,13 +65,22 @@ KF_SUFFIX = re.compile(
 HARD_WORDS = ("绝对", "必须", "一定", "别")
 SOFT_WORDS = ("尽量", "最好", "能不", "如果可以")
 
-# ---- 时长: 「四小时」「半小时」「一个半小时」「45 分钟」
+# ---- 时长: 「四小时」「半小时」「一个半小时」「两个半小时」「1.5 小时」「45 分钟」
 CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
           "七": 7, "八": 8, "九": 9, "十": 10}
+#
+# ★ 顺序不能乱：先具体后笼统。
+#   踩过的两个坑（离线校验 636 条明说时长的事项，错的 100% 是这两类）：
+#     · "2.5 小时"  -> 被抽成 300。因为 \d+ 只吃到 "2"，后面看到 "." 匹配不上，
+#                      正则引擎往后挪一格，把 "5 小时" 当成了整体。
+#     · "两个半小时" -> 被抽成 30。只认了尾巴上的 "半小时"，前面的"两个"丢了。
+#   所以：带小数的写法要排在纯中文数字之前，"X个半小时" 要单独一条。
 DUR_RX = re.compile(
-    r"(?:(?P<h>一个)?半\s*(?:个)?小时"
-    r"|(?P<num>[一二两三四五六七八九十\d]+)\s*(?:个)?\s*(?P<unit>小时|钟头)"
-    r"|(?P<min>\d+|[一二两三四五六七八九十]+)\s*(?P<munit>分钟|分))")
+    r"(?P<cnhalf>(?P<cnfeat>[一二两三四五六七八九十\d]+)\s*个\s*半\s*(?:个)?\s*小时)"
+    r"|(?P<dec>\d+(?:\.\d+)?)\s*(?:个)?\s*(?:小时|钟头)"
+    r"|(?P<cn>[一二两三四五六七八九十]+)\s*(?:个)?\s*(?:小时|钟头)"
+    r"|(?P<half>半\s*(?:个)?\s*小时)"
+    r"|(?P<min>\d+|[一二两三四五六七八九十]+)\s*(?:分钟|分)")
 QUARTER_RX = re.compile(r"一刻钟?|一刻")
 
 # ---- 日期说法（只抓"表达"，不解析成绝对日期）
@@ -101,15 +110,24 @@ def cn_to_int(s: str) -> int | None:
 
 
 def _dur_from_match(m: re.Match) -> int | None:
-    g = m.group(0)
-    # "半小时" / "一个半小时" —— 都含"半"和"小时", 靠有没有"一个"区分。
-    # ★ 注意 h 组捕获的是 "一个", "半小时" 时它是 None, 所以不能用它判断"是不是半",
-    #   要看匹配到的整段文本。
-    if "小时" in g and "半" in g:
-        return 90 if m.group("h") else 30
-    if m.group("num"):
-        v = cn_to_int(m.group("num"))
+    """把正则匹配到的一段时长表达换算成分钟。分支顺序与 DUR_RX 一致。"""
+    # "两个半小时" / "一个半小时" -> N 小时 + 30 分钟
+    if m.group("cnhalf"):
+        v = cn_to_int(m.group("cnfeat"))
+        return v * 60 + 30 if v else None
+    # "1.5 小时" / "2 小时"
+    if m.group("dec"):
+        try:
+            return int(round(float(m.group("dec")) * 60))
+        except ValueError:
+            return None
+    # "两小时" / "四十五分钟" 之类的中文数字
+    if m.group("cn"):
+        v = cn_to_int(m.group("cn"))
         return v * 60 if v else None
+    # 光一个"半小时"
+    if m.group("half"):
+        return 30
     if m.group("min"):
         return cn_to_int(m.group("min"))
     return None

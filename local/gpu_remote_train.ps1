@@ -145,7 +145,8 @@ else
   command -v tmux >/dev/null && echo "tmux 已装" || echo "!! tmux 装不上，训练断线即中断"
 fi
 if [ -d "$RemoteRepo/.git" ]; then
-  cd "$RemoteRepo" && git pull -q && echo "REPO_UPDATED"
+  cd "$RemoteRepo" || exit 1
+  git fetch --depth 1 origin main -q && git reset --hard FETCH_HEAD -q && echo "REPO_SYNCED $(git log --oneline -1)"
 else
   git clone --depth 1 "$RepoUrl" "$RemoteRepo" && echo "REPO_CLONED"
 fi
