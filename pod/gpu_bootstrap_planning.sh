@@ -208,24 +208,58 @@ say "6. 校验标签正确性（不通过就叫停）"
 if [ "$SKIP_TRAIN" = "1" ]; then
   say "已按要求停在训练前（--skip-train）"
   echo "数据: $DATA"
-  echo "手动训练: $PY $POD_DIR/train_lora.py --model $BASE_DIR --train $DATA/train.jsonl --test $DATA/test.jsonl --out $WORK/output --epochs 3 --batch $BATCH --accum $ACCUM --precision fp16"
+  echo "手动训练: $PY $POD_DIR/train_lora.py --model $BASE_DIR --train $DATA/train.jsonl --test $DATA/test.jsonl --out $WORK/output --epochs 3 --batch $BATCH --accum $ACCUM --precision auto"
   exit 0
 fi
 
 say "7. 微调（这一步最久）"
 OUT="$WORK/output"
-rm -rf "$OUT"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 TRAIN_LOG="$LOG_DIR/train.log"
-"$PY" "$POD_DIR/train_lora.py" \
-  --model "$BASE_DIR" \
-  --train "$DATA/train.jsonl" \
-  --test  "$DATA/test.jsonl" \
-  --out   "$OUT" \
-  --epochs 3 --batch "$BATCH" --accum "$ACCUM" \
-  --precision fp16 --log-every 50 \
-  > "$TRAIN_LOG" 2>&1
-TRAIN_RC=$?
+
+# ★ --precision 用 auto，不要写死 fp16。
+#   实测踩过：写死 fp16 时 train_lora.py 里 load_dtype 取的是 **float32**
+#   （`bfloat16 if precision=="bf16" else float32`），4B 权重就是 16GB，
+#   24G 的 4090 直接 OOM。auto 会按算力选：sm_80+ 用 bf16（权重 8GB），
+#   老卡才退回 fp16。4090 是 sm_89，走 bf16。
+#
+# ★ 显存不够时自动降 batch 重试。显存估算很难一次准（激活大小和实现细节有关），
+#   与其赌，不如让它自己退：OOM 就把 batch 减半、accum 加倍（等效 batch 不变），
+#   最多退 3 次。这样半夜跑也不用人盯。
+run_train() {
+  local b=$1 a=$2
+  rm -rf "$OUT"
+  echo "  batch=$b accum=$a（等效 $((b * a))）"
+  "$PY" "$POD_DIR/train_lora.py" \
+    --model "$BASE_DIR" \
+    --train "$DATA/train.jsonl" \
+    --test  "$DATA/test.jsonl" \
+    --out   "$OUT" \
+    --epochs 3 --batch "$b" --accum "$a" \
+    --precision auto --log-every 50 \
+    > "$TRAIN_LOG" 2>&1
+  return $?
+}
+
+TRAIN_RC=1
+for attempt in 1 2 3 4; do
+  run_train "$BATCH" "$ACCUM" && { TRAIN_RC=0; break; }
+  tail -20 "$TRAIN_LOG"
+  if grep -qa "out of memory" "$TRAIN_LOG"; then
+    if [ "$BATCH" -le 1 ]; then
+      echo "  !! batch 已经降到 1 还是 OOM —— 显存确实不够，换 1.7B 重试吧"
+      break
+    fi
+    echo "  显存不足，降 batch 重试（第 $attempt 次）"
+    BATCH=$((BATCH / 2))
+    ACCUM=$((ACCUM * 2))
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  else
+    echo "  !! 训练失败但不是 OOM，不做自动降级"
+    break
+  fi
+done
+
 tail -25 "$TRAIN_LOG"
 [ "$TRAIN_RC" -eq 0 ] || die "训练失败，完整日志: $TRAIN_LOG"
 
