@@ -117,19 +117,22 @@ fi
 echo "  pip $("$PY" -m pip --version | awk '{print $2}')"
 
 say "3. 装训练依赖"
+# 先把"除 torch 以外"的依赖单独列出来（两个分支都要用，所以无条件生成）
+grep -viE '^torch|^#' "$POD_DIR/requirements-train.txt" > "$WORK/req-non-torch.txt"
+
 if [ "$HAVE_CUDA_TORCH" = "1" ]; then
   echo "  复用系统预装的 CUDA torch，只装其余依赖"
-  grep -viE '^torch|^#' "$POD_DIR/requirements-train.txt" > "$WORK/req-non-torch.txt"
   "$PY" -m pip install -q $PIP_MIRROR -r "$WORK/req-non-torch.txt" || die "依赖安装失败"
 else
-  echo "  系统没有 CUDA torch，从 PyTorch 官方源装 cu124 版（约 2.5GB）"
-  "$PY" -m pip install -q --index-url https://download.pytorch.org/whl/cu124 \
-    torch torchvision 2>/dev/null \
-    || "$PY" -m pip install -q -i https://pypi.tuna.tsinghua.edu.cn/simple torch \
-    || die "装 torch 失败"
-  "$PY" -m pip install -q $PIP_MIRROR -r "$WORK/req-non-torch.txt" 2>/dev/null \
-    || "$PY" -m pip install -q $PIP_MIRROR -r "$POD_DIR/requirements-train.txt" \
-    || die "依赖安装失败"
+  # Linux 的 PyPI torch wheel 本身就带 CUDA runtime，走国内镜像比 pytorch.org 快得多。
+  # 先国内镜像，不行再退回官方源。
+  echo "  系统没有 CUDA torch，开始安装（约 2-2.5GB，耐心等）"
+  "$PY" -m pip install -q $PIP_MIRROR torch || {
+      echo "  国内镜像装 torch 失败，改从 pytorch.org 装"
+      "$PY" -m pip install -q --index-url https://download.pytorch.org/whl/cu124 \
+          torch torchvision || die "装 torch 失败"
+  }
+  "$PY" -m pip install -q $PIP_MIRROR -r "$WORK/req-non-torch.txt" || die "依赖安装失败"
 fi
 
 "$PY" - <<'EOF'
