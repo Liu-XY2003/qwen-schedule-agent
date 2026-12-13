@@ -68,6 +68,10 @@ class Task:
     min_chunk_min: int = 30
     depends_on: tuple[str, ...] = ()
     pinned_start: datetime | None = None   # 上一版计划的时间, 用于稳定性
+    # 硬锁定的开始时间。和 pinned_start 的区别:
+    #   pinned_start 是**软**约束（稳定性权重，可以为了可行性挪动）
+    #   fixed_start  是**硬**约束（用户明确说"放在十点"，就必须十点）
+    fixed_start: datetime | None = None
 
 
 @dataclass
@@ -122,14 +126,17 @@ class Weights:
     soft_hard: int = 10_000        # 解释阶段: 软化硬约束的惩罚单价
 
 
+# 可用时段。晚间放到 23:00 —— 实测用户会说"游戏放在晚上十点"，
+# 原来 22:00 截止会导致 22:00 开始 + 1 小时直接出界，整个模型不可行。
+# 对个人日程来说 22:00-23:00 也是正常活动时间。
 DEFAULT_WINDOWS = {
-    0: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 22 * 60)],
-    1: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 22 * 60)],
-    2: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 22 * 60)],
-    3: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 22 * 60)],
-    4: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 22 * 60)],
-    5: [DayWindow(9 * 60, 12 * 60), DayWindow(14 * 60, 21 * 60)],
-    6: [DayWindow(9 * 60, 12 * 60), DayWindow(14 * 60, 21 * 60)],
+    0: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 23 * 60)],
+    1: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 23 * 60)],
+    2: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 23 * 60)],
+    3: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 23 * 60)],
+    4: [DayWindow(8 * 60, 12 * 60), DayWindow(13 * 60 + 30, 23 * 60)],
+    5: [DayWindow(9 * 60, 12 * 60), DayWindow(14 * 60, 23 * 60)],
+    6: [DayWindow(9 * 60, 12 * 60), DayWindow(14 * 60, 23 * 60)],
 }
 
 PREF_WINDOWS = {
@@ -251,6 +258,7 @@ def _solve(tasks, fixed, ws, cut, windows, load_cap, comfort, buffer_min, w: Wei
 
     for tid, c in chunks.items():
         by_id[tid] = []
+        task: Task = c["task"]
         for k, size in enumerate(c["sizes"]):
             lo = 0
             hi = MIN_PER_WEEK - size
@@ -261,6 +269,13 @@ def _solve(tasks, fixed, ws, cut, windows, load_cap, comfort, buffer_min, w: Wei
             iv = model.NewIntervalVar(st, size, en, f"iv_{tid}_{k}")
             intervals.append(iv)
             by_id[tid].append({"start": st, "end": en, "size": size, "k": k})
+
+            # 硬锁定开始时间（用户明确说"放在十点"）。
+            # 只有第一块能被锁 —— 拆分的后续块跟着排就行，否则会自相矛盾。
+            if k == 0 and task.fixed_start is not None:
+                want = _minutes(task.fixed_start, ws)
+                if 0 <= want <= hi:
+                    model.Add(st == want)
     model.AddNoOverlap(intervals)
 
     for tid, c in chunks.items():

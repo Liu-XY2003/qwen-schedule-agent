@@ -361,14 +361,39 @@ def plan_endpoint(body: PlanIn):
     """
     t0 = time.perf_counter()
     try:
-        from planning import plan_from_text
+        from planning import plan_from_envelope, plan_from_text
+        import adjust
     except ImportError as e:                     # 没装 ortools 的降级
         return JSONResponse(
             {"error": f"规划求解器不可用（缺依赖）: {e}",
              "hint": "pip install -r bridge/requirements-planner.txt"},
             status_code=503)
 
-    prev = LAST_PLANS.get(body.session, {}).get("assignments") if body.keep else None
+    state = LAST_PLANS.get(body.session) if body.keep else None
+    prev = (state or {}).get("assignments") or None
+    out = {"kept_from_prev": bool(state)}
+
+    # ---- 多轮调整 ----
+    # ★ 不能把"原始素材 + 追加的一句"拼起来重抽。
+    #   实测：追加"游戏时间放在晚上十点"，模型会把它当成**新任务「游戏时间」**，
+    #   因为它只会"从文本里提取任务"，没有"修改已有任务"的概念。
+    #   正确做法：用确定性规则把追加文本解析成操作（改时间/删除），直接改上一版信封。
+    #   解析不出来（比如追加的是一条新限制"周三上午别排"）才退回整体重抽。
+    adjusted_desc = None
+    if state:
+        parsed = adjust.parse_adjustment(body.text.strip(),
+                                         state["envelope"].get("items") or [])
+        if parsed:
+            env2, fixed, adjusted_desc = adjust.apply_ops(
+                state["envelope"], parsed["ops"], prev or [])
+            try:
+                res = plan_from_envelope(env2, prev=prev, fixed_starts=fixed)
+                env = env2
+            except Exception as e:
+                return JSONResponse({"error": f"调整后排期失败: {e}"}, status_code=422)
+            # 跳过后面的整体抽取
+            return _finish_plan(out, env, res, body.session, prev, t0,
+                                adjusted_desc, LAST_PLANS)
 
     try:
         env, res = plan_from_text(body.text.strip(), llama_url=LLAMA_URL,
@@ -376,9 +401,16 @@ def plan_endpoint(body: PlanIn):
     except Exception as e:
         return JSONResponse({"error": f"抽取失败: {e}"}, status_code=422)
 
-    out = {"envelope": env,
-           "elapsed_ms": round((time.perf_counter() - t0) * 1000),
-           "kept_from_prev": bool(prev)}
+    return _finish_plan(out, env, res, body.session, prev, t0, None, LAST_PLANS)
+
+
+def _finish_plan(out, env, res, session, prev, t0, adjusted_desc, store):
+    """把计划结果整理成响应，并记住这一版（供下一轮调整用）。"""
+    out = dict(out)
+    out["envelope"] = env
+    out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000)
+    if adjusted_desc:
+        out["adjusted"] = adjusted_desc
 
     if res is None:                              # clarify / reject
         out["plan"] = None
@@ -396,13 +428,14 @@ def plan_endpoint(body: PlanIn):
         "objective": res.objective,
         "solve_ms": res.solve_ms,
         "violations": res.violations,
+        "note": res.note or None,
         "assignments": new_asg,
         "diff": _plan_diff(prev or [], new_asg) if prev else None,
         "prev_count": len(prev or []),
     }
     if res.feasible:
-        LAST_PLANS[body.session] = {"assignments": new_asg,
-                                    "at": datetime.now().isoformat(timespec="seconds")}
+        store[session] = {"assignments": new_asg, "envelope": env,
+                          "at": datetime.now().isoformat(timespec="seconds")}
     return out
 
 
@@ -1091,12 +1124,14 @@ async function makePlan(){
   await runPlan(text, false, $("#pgo"), "生成计划");
 }
 
-// 多轮: 在原有素材后追加一句限制，重排时已排好的尽量不动
+// 多轮调整：**只把这一句发给服务端**，不要和原始素材拼接。
+// 拼接后整体重抽会让模型把"游戏时间放在十点"当成一个新任务「游戏时间」——
+// 因为抽取模型只会"从文本里提取任务"，没有"修改已有任务"的概念。
+// 服务端会用确定性规则把它解析成对上一版事项的操作（改时间/删除）。
 async function adjustPlan(){
   const more = $("#pmore").value.trim();
   if(!more) return;
-  const full = PLAN_TEXT + "；" + more;
-  await runPlan(full, true, $("#pmorego"), "按新限制重排");
+  await runPlan(more, true, $("#pmorego"), "按新限制重排");
 }
 
 async function runPlan(text, keep, btn, label){
@@ -1129,6 +1164,17 @@ async function runPlan(text, keep, btn, label){
     PLANENV = env;
     let msg = "已生成 <b>" + asg.length + "</b> 项安排 · 求解 " +
               j.plan.solve_ms + "ms · 整体 " + j.elapsed_ms + "ms";
+    // 服务端如果把它识别成了"调整已有事项"，明确告诉用户改了什么 ——
+    // 否则用户不知道为什么这次没多出任务
+    if(j.adjusted && j.adjusted.length){
+      msg += '<div class="dline">已按你说的调整：' +
+             j.adjusted.map(esc).join("；") + '</div>';
+    }
+    // 指定的时刻排不下时（比如"晚上十点"超出可用时段），明确说明
+    if(j.plan.note){
+      msg += '<div class="dline" style="color:var(--warn)">' +
+             esc(j.plan.note) + '</div>';
+    }
     const d = j.plan.diff;
     if(d){
       const parts = [];

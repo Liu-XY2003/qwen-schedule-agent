@@ -111,6 +111,12 @@ jobs:
         working-directory: bridge
         run: python test_rules.py
 
+      # 多轮调整：用户说"游戏时间放在晚上十点"要能改到已有事项上，
+      # 而不是多出一个「游戏时间」任务（用户报告过这个 bug）
+      - name: 多轮调整解析（改时间/删除，不重抽）
+        working-directory: bridge
+        run: python test_adjust.py
+
       - name: 演示跑一遍（确认能出计划）
         working-directory: bridge
         run: python planner.py

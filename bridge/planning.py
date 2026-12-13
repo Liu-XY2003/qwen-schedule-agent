@@ -357,6 +357,48 @@ def to_planner_inputs(env: dict, today: date | None = None,
     return tasks, windows
 
 
+def plan_from_envelope(env: dict, *, today: date | None = None,
+                       now: datetime | None = None,
+                       prev: list[dict] | None = None,
+                       fixed_starts: dict[int, datetime] | None = None):
+    """已经拿到信封时直接排期（不重新抽取）。
+
+    多轮调整就走这条路：用户在上一版基础上说"游戏放在十点"，我们只改信封里
+    那一项的时间，不重抽。重抽会让模型把"游戏时间"当成一个新任务 —— 这是
+    实测踩过的坑，详见 adjust.py 的说明。
+
+    fixed_starts: {信封 items 的下标: 硬锁定的开始时间}
+
+    ★ 硬锁定会失败。最常见的场景：用户说"游戏放在晚上十点"，而默认可用时段
+      到 22:00 结束，22:00 开始 + 60 分钟 = 23:00 出界，整个模型直接不可行。
+      这时退回**软偏好**（pinned_start，尽量靠近），并在 note 里说清楚，
+      而不是甩用户一句"排不出来"。
+    """
+    from planner import plan                       # 延迟导入
+
+    tasks, windows = to_planner_inputs(env, today, prev=prev)
+    pinned_idx = [i for i, tk in enumerate(tasks)
+                  if (fixed_starts or {}).get(i) is not None]
+    for i in pinned_idx:
+        tasks[i].fixed_start = fixed_starts[i]
+
+    res = plan(tasks, [], windows=windows, week_start=None,
+               not_before=now or datetime.now())
+    if res.feasible or not pinned_idx:
+        return res
+
+    # 硬锁定不可行 -> 改成软偏好重试
+    for i in pinned_idx:
+        tasks[i].pinned_start = tasks[i].fixed_start
+        tasks[i].fixed_start = None
+    res2 = plan(tasks, [], windows=windows, week_start=None,
+                not_before=now or datetime.now())
+    if res2.feasible:
+        res2.note = ("你指定的时刻超出了可用时段，已安排在最近的可排位置")
+        return res2
+    return res
+
+
 def plan_from_text(text: str, *, llama_url: str | None = None,
                    today: date | None = None, now: datetime | None = None,
                    prev: list[dict] | None = None):
