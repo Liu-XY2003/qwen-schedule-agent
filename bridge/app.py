@@ -728,7 +728,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 .dstat.same{background:color-mix(in srgb,var(--muted) 16%,transparent);color:var(--muted)}
 .dstat.moved{background:color-mix(in srgb,var(--warn) 20%,transparent);color:var(--warn)}
 .dstat.new{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent)}
-.dstat.gone{background:color-mix(in srgb,#d9534f 18%,transparent);color:#d9534f}
+.dstat.gone{background:color-mix(in srgb,var(--danger) 18%,transparent);color:var(--danger)}
 .pitem .pbadge{font-size:11px;padding:1px 6px;border-radius:8px;flex:none}
 .pitem .pbadge.moved{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}
 .pitem .pbadge.new{background:color-mix(in srgb,var(--accent) 22%,transparent);color:var(--accent)}
