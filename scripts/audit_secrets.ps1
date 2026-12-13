@@ -133,8 +133,12 @@ foreach ($b in $big) {
 }
 
 # --- .ps1 必须带 UTF-8 BOM (计划任务用 PowerShell 5.1, 无 BOM 会按 GBK 读崩) ---
+# ★ 要跳过 $skipDirs（尤其 .venv-planner）。虚拟环境里有第三方 .ps1（Activate.ps1）
+#   本来就没 BOM，而我们管不着。不跳过的话本地审计永远报 1 条 HIGH，
+#   时间一长就会把这条当"已知噪声"忽略，真出问题时反而看不见。
 foreach ($p in (Get-ChildItem -Path $Root -Recurse -File -Filter *.ps1 -ErrorAction SilentlyContinue)) {
     $rel = $p.FullName.Substring($Root.Length).TrimStart('\')
+    if (($rel -split '\\') | Where-Object { $skipDirs -contains $_ }) { continue }
     $bytes = [System.IO.File]::ReadAllBytes($p.FullName)
     if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
         Add-Finding 'HIGH' '.ps1 缺少 UTF-8 BOM' $rel 0 'PowerShell 5.1 会按 GBK 解析, 中文直接崩'

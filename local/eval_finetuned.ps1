@@ -33,7 +33,8 @@ Write-Host "=== 1. 准备留出测试集 ===" -ForegroundColor Cyan
 $Data = Join-Path $env:TEMP 'plandata'
 $TestJsonl = Join-Path $Data 'test.jsonl'
 if (-not (Test-Path $TestJsonl)) {
-    & 'C:\Users\zaoch\anaconda3\python.exe' (Join-Path $Root 'pod\gen_planning_dataset.py') `
+    # 生成器是纯标准库，用 venv 里的 python 就够（不写死本机用户名路径）
+    & $Py (Join-Path $Root 'pod\gen_planning_dataset.py') `
         --train 4000 --test 400 --outdir $Data | Select-Object -First 2
 }
 Write-Host "  测试集: $TestJsonl"
