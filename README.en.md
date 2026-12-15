@@ -479,6 +479,12 @@ A few docs worth reading:
 
 ---
 
+## Acknowledgements
+
+- **Zhang Guangyao (张光耀)** — Technical Advisor
+
+---
+
 ## License
 
 [MIT](LICENSE)

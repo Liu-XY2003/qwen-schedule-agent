@@ -448,6 +448,12 @@ llama.cpp 支持 `response_format: {"type":"json_schema", ...}`，解码时直�
 
 ---
 
+## 致谢
+
+- **张光耀** —— 项目技术指导
+
+---
+
 ## 许可
 
 [MIT](LICENSE)
