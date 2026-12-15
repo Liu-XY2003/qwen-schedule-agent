@@ -53,6 +53,20 @@
             "type": "string",
             "enum": ["am", "pm", "eve", "none"],
             "description": "用户对时段有偏好时填。没提就 none"
+          },
+          "fixed_start_date": {
+            "type": "string",
+            "description": "固定时间点(如上课/开会)的开始日期表达; 由确定性规则填充, 模型不输出"
+          },
+          "fixed_start_time": {
+            "type": "string",
+            "description": "固定时间点的开始时刻 HH:MM; 由确定性规则填充, 模型不输出"
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 4,
+            "description": "顺序依赖: 这些事项完成之后本事项才能开始(按 title 引用); 由确定性规则填充"
           }
         }
       }

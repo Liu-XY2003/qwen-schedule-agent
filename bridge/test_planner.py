@@ -215,6 +215,29 @@ if r.feasible:
        r.assignments[0].start >= _dt.now().replace(second=0, microsecond=0),
        f"{r.assignments[0].start}")
 
+# ---------------------------------------------------------------- 14. 固定时间点（用户报的"上课时间错误"）
+# "明早八点上课" 的 08:00 是开始时间，不是"在此前做完"。fixed_start 必须落在 08:00。
+FS = datetime(2026, 11, 2, 8, 0)
+r = plan([Task("a", "上课", 90, fixed_start=FS, splittable=False)],
+         week_start=WS)
+ok("固定时间点可解", r.feasible)
+if r.feasible:
+    a = min(r.assignments, key=lambda x: x.start)
+    ok("上课从 08:00 开始（不是在此前结束）",
+       a.start == FS, f"{a.start}")
+
+# ---------------------------------------------------------------- 15. 顺序依赖
+# "上完课提醒我买菜" -> 买菜 must start after 上课 ends
+r = plan([Task("a", "上课", 60, fixed_start=FS, splittable=False),
+          Task("b", "买菜", 30, depends_on=("a",), splittable=False)],
+         week_start=WS)
+ok("带依赖可解", r.feasible)
+if r.feasible:
+    bk = [x for x in r.assignments if x.title == "买菜"]
+    ok("依赖被满足：买菜在上课结束之后",
+       bk and all(x.start >= FS + timedelta(minutes=60) for x in bk),
+       f"{bk}")
+
 print()
 if FAILS:
     print(f"失败 {len(FAILS)}/{CHECKS}: {FAILS}")

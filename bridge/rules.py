@@ -90,10 +90,21 @@ QUARTER_RX = re.compile(r"一刻钟?|一刻")
 
 # ---- 日期说法（只抓"表达"，不解析成绝对日期）
 DATE_RX = re.compile(
-    r"(?:(?:下下|下|这|本|上)?周[一二三四五六日天]"
+    r"(?:今早|今晨|今晚|今夜|明早|明晨|明晚|明夜|明儿"
+    r"|(?:下下|下|这|本|上)?周[一二三四五六日天]"
     r"|\d{1,2}\s*[-/月]\s*\d{1,2}\s*[日号]?"
     r"|今天|明天|后天|大后天)")
 TIME_RX = re.compile(r"(?<!\d)([01]?\d|2[0-3])\s*[:：]\s*([0-5]\d)(?!\d)")
+
+# "明早/今晚" 这类说法统一成 planning.resolve_deadline 认识的词
+_DAY_WORD = {
+    "今早": "今天", "今晨": "今天", "今晚": "今天", "今夜": "今天",
+    "明早": "明天", "明晨": "明天", "明晚": "明天", "明夜": "明天", "明儿": "明天",
+}
+# 出现在分句里就说明是"截止"而不是"固定时间点"
+DEADLINE_MARK = re.compile(r"前|截止|之前|以前")
+# 顺序依赖的引导词："上完课…""写完报告…"
+DEP_MARK = re.compile(r"(?:上完|做完|写完|开完|吃完|考完|练完|看完|忙完|结束)")
 
 
 def cn_to_int(s: str) -> int | None:
@@ -240,16 +251,64 @@ def blank_spans(text: str, spans) -> str:
     return "".join(buf)
 
 
+def find_dependencies(text: str, titles: list[str]) -> dict[int, list[int]]:
+    """从「上完X 再/提醒我 Y」这类句式抽顺序依赖：Y 必须在 X 之后。
+
+    实测："上完课提醒我买菜" → 买菜 depends_on 上课。
+    标题是模型抽的（"上课"），原文说的是"上完课" —— 用**标题后缀**去对
+    "标志词后面紧跟的字"，所以 "上课" 的后缀 "课" 能对上 "上完|课"。
+    """
+    out: dict[int, list[int]] = {}
+    if not text or not titles:
+        return out
+    for sent in re.split(r"[。；;\n]", text):
+        for m in DEP_MARK.finditer(sent):
+            rest = sent[m.end():]
+            src, src_len = None, 0
+            for i, t in enumerate(titles):
+                if not t:
+                    continue
+                for n in range(len(t), 0, -1):
+                    if rest.startswith(t[-n:]) and n > src_len:
+                        src, src_len = i, n
+            if src is None:
+                continue
+            # 依赖对象只看标志词**之后**的文字（"上完课提醒我买菜" -> 买菜）。
+            # 原来的写法看整句，结果"今晚回家，…上完课提醒我买菜"整句里所有
+            # 事项都被挂上了"上课之后"的依赖 → 回家 既截止今天又要等明天上课 → 不可行。
+            for j, t in enumerate(titles):
+                if j == src or not t or t not in rest:
+                    continue
+                out.setdefault(j, [])
+                if src not in out[j]:
+                    out[j].append(src)
+    return out
+
+
 def find_date_time(clause: str) -> tuple[str | None, str | None]:
-    """在一个分句里找日期说法和时刻。"""
+    """在一个分句里找日期说法和时刻。
+
+    ★ 时刻不只认 "8:00"，也认中文说法（"明早八点上课"）——
+      之前 TIME_RX 只匹配带冒号的 HH:MM，'八点' 直接被漏掉，导致
+      "明早八点上课" 的 上课 完全没时间。
+    """
     d = None
     m = DATE_RX.search(clause)
     if m:
-        d = re.sub(r"\s+", "", m.group(0))
+        d = _DAY_WORD.get(re.sub(r"\s+", "", m.group(0)),
+                          re.sub(r"\s+", "", m.group(0)))
     t = None
     mt = TIME_RX.search(clause)
     if mt:
         t = f"{int(mt.group(1)):02d}:{mt.group(2)}"
+    if t is None:
+        try:
+            from adjust import parse_clock        # 中文时刻（八点/下午三点半）
+            clock = parse_clock(clause)
+            if clock:
+                t = f"{clock[0]:02d}:{clock[1]:02d}"
+        except Exception:
+            pass
     return d, t
 
 
@@ -348,10 +407,32 @@ def augment(env: dict, text: str) -> dict:
             it["duration_min"] = ds[0]
 
         d, t = find_date_time(scope)
-        if d:
-            it["deadline_date"] = d
-        if t:
-            it["deadline_time"] = t
+        # ★ 区分「固定时间点」和「截止」：
+        #   "明早八点上课" / "周二下午两点开会" 里的时刻是**开始时间**，
+        #   不是"必须在这之前做完"。原来一律写成 deadline_time，结果
+        #   上课被排在 7:00-8:00（截止 8:00）而不是 8:00 开始 —— 用户报的
+        #   "上课时间错误" 就是这个。
+        if t and not DEADLINE_MARK.search(scope):
+            if d:
+                it["fixed_start_date"] = d
+                if it.get("deadline_date") == d:
+                    it.pop("deadline_date", None)
+            it["fixed_start_time"] = t
+            # 模型可能把同一时刻也当成了截止，清掉以免 start==deadline 不可行
+            it.pop("deadline_time", None)
+        else:
+            if d:
+                it["deadline_date"] = d
+            if t:
+                it["deadline_time"] = t
+
+    # 顺序依赖："上完课提醒我买菜" -> 买菜 要在 上课 之后
+    deps = find_dependencies(item_text, titles)
+    for i, srcs in deps.items():
+        it = items[i]
+        names = [titles[j] for j in srcs if 0 <= j < len(titles)]
+        if names:
+            it["depends_on"] = names
 
     out["items"] = items
 

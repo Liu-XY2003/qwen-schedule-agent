@@ -73,12 +73,15 @@ eq("0.5 小时", D("0.5 小时"), [30])
 # ---------------------------------------------------------------- 日期 / 时刻
 DT = rules.find_date_time
 eq("周五 + 18:00", DT("周五 18:00 前交"), ("周五", "18:00"))
-eq("下周三", DT("下周三下午两点"), ("下周三", None))
+# 中文时刻现在也认了（用户报的"明早八点上课"）：之前 "下午两点" 会返回 None
+eq("下周三 + 中文时刻", DT("下周三下午两点"), ("下周三", "14:00"))
 eq("11-07", DT("11-07 之前"), ("11-07", None))
 eq("11月7号", DT("11月7号交"), ("11月7号", None))
 eq("明天", DT("明天中午前"), ("明天", None))
 eq("没有日期", DT("把报告写完"), (None, None))
-eq("中文时间不算", DT("下午两点开会"), (None, None))
+eq("中文时间（下午两点）", DT("下午两点开会"), (None, "14:00"))
+eq("明早八点", DT("明早八点上课"), ("明天", "08:00"))
+eq("今晚", DT("今晚回家"), ("今天", None))
 
 # ---------------------------------------------------------------- 区间抹除
 eq("抹除区间", rules.blank_spans("abcdef", [(1, 3)]), "a  def")
@@ -156,8 +159,32 @@ eq("逗号并列多事项: 周报时长保持 30", _mo["items"][0]["duration_min
 eq("逗号并列多事项: 需求评审会时长保持 60", _mo["items"][1]["duration_min"], 60)
 eq("逗号并列多事项: 方案初稿时长 180", _mo["items"][2]["duration_min"], 180)
 eq("逗号并列多事项: 方案初稿日期 周四", _mo["items"][2]["deadline_date"], "周四")
-eq("逗号并列多事项: 需求评审会时间 14:00",
-   _mo["items"][1]["deadline_time"], "14:00")
+# "周二下午两点开会" 的 14:00 是**开始时间**，不是截止 —— 应进 fixed_start_*
+eq("需求评审会 14:00 是固定开始（不是截止）",
+   (_mo["items"][1].get("fixed_start_date"),
+    _mo["items"][1].get("fixed_start_time")), ("周二", "14:00"))
+eq("需求评审会不再有 deadline_time",
+   _mo["items"][1].get("deadline_time"), None)
+
+# ---- 用户报的场景：明早八点上课（中文时刻 + 明早） / 上完课提醒我买菜（依赖）
+_lesson = rules.augment(
+    {"status": "ok",
+     "items": [
+         {"title": "买菜", "duration_min": 30},
+         {"title": "晚饭", "duration_min": 30},
+         {"title": "回家", "duration_min": 30},
+         {"title": "上课", "duration_min": 60},
+     ],
+     "constraints": []},
+    "近两日计划如下：今晚回家，明天晚饭做鱼肉，明早八点上课，上完课提醒我买菜。")
+_lesson_items = {it["title"]: it for it in _lesson["items"]}
+eq("★ 明早八点上课 -> 明天 08:00 固定开始",
+   (_lesson_items["上课"].get("fixed_start_date"),
+    _lesson_items["上课"].get("fixed_start_time")), ("明天", "08:00"))
+eq("★ 上完课提醒我买菜 -> 买菜依赖上课",
+   _lesson_items["买菜"].get("depends_on"), ["上课"])
+eq("回家不被误加依赖", _lesson_items["回家"].get("depends_on"), None)
+eq("晚饭不被误加依赖", _lesson_items["晚饭"].get("depends_on"), None)
 
 
 # ---- 回归: 模型给的约束必须能落地, 否则是编的

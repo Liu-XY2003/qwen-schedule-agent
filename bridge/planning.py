@@ -257,9 +257,9 @@ def resolve_deadline(expr: str | None, today: date) -> date | None:
             d += timedelta(days=7)
         return d
 
-    if s in ("今天", "今日"):
+    if s in ("今天", "今日", "今早", "今晨", "今晚", "今夜"):
         return today
-    if s in ("明天", "明日"):
+    if s in ("明天", "明日", "明早", "明晨", "明晚", "明夜", "明儿"):
         return today + timedelta(days=1)
     if s in ("后天",):
         return today + timedelta(days=2)
@@ -310,10 +310,16 @@ def to_planner_inputs(env: dict, today: date | None = None,
 
     today = today or date.today()
     tasks: list[Task] = []
-    for i, it in enumerate(env.get("items") or []):
+    env_items = env.get("items") or []
+    for i, it in enumerate(env_items):
         dl_date = resolve_deadline(it.get("deadline_date"), today)
         dl_time = resolve_time(it.get("deadline_time")) or time(23, 59)
         deadline = (datetime.combine(dl_date, dl_time) if dl_date else None)
+        # 固定时间点（上课/开会这种"几点开始"）：规则层填 fixed_start_date/time
+        fs_date = resolve_deadline(it.get("fixed_start_date"), today)
+        fs_time = resolve_time(it.get("fixed_start_time"))
+        fixed_start = (datetime.combine(fs_date, fs_time)
+                       if (fs_date and fs_time) else None)
         tasks.append(Task(
             id=f"t{i}",
             title=str(it.get("title") or f"事项{i}")[:40],
@@ -324,7 +330,24 @@ def to_planner_inputs(env: dict, today: date | None = None,
             preferred=(None if (it.get("preferred") or "none") == "none"
                        else it.get("preferred")),
             splittable=bool(it.get("splittable")),
+            fixed_start=fixed_start,
         ))
+
+    # 顺序依赖：信封里用 title 引用（"买菜": depends_on ["上课"]），
+    # planner 要的是 task id，这里换算。
+    title_to_id = {str(it.get("title") or ""): f"t{i}"
+                   for i, it in enumerate(env_items)}
+    for i, it in enumerate(env_items):
+        deps = it.get("depends_on") or []
+        if not deps or i >= len(tasks):
+            continue
+        ids = []
+        for d in deps:
+            tid = title_to_id.get(str(d))
+            if tid and tid != tasks[i].id and tid not in ids:
+                ids.append(tid)
+        if ids:
+            tasks[i].depends_on = tuple(ids)
 
     # 按标题把上一版的时间钉住（同名任务只取最早那一块，够用且简单）
     if prev:
