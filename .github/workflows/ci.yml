@@ -77,6 +77,12 @@ jobs:
         working-directory: bridge
         run: python test_plan_accept.py
 
+      # 失败样本收集：每次 /api/plan 落本地日志，“这条不对”能标上。
+      # 放这个 job 是因为它要起 uvicorn（planning job 没装 fastapi/uvicorn）
+      - name: 失败样本收集（plan_log）
+        working-directory: bridge
+        run: python test_plan_log.py
+
   # ---------------------------------------------------------------- 规划求解器
   planner:
     name: 规划求解器 (CP-SAT)
@@ -120,11 +126,6 @@ jobs:
       - name: 演示跑一遍（确认能出计划）
         working-directory: bridge
         run: python planner.py
-
-      # 失败样本收集：每次 /api/plan 都要落一条本地日志，"这条不对"能标上
-      - name: 失败样本收集（plan_log）
-        working-directory: bridge
-        run: python test_plan_log.py
 
   # ---------------------------------------------------------------- 规划训练数据
   # 训练本身要 GPU, CI 里跑不了; 但**数据集正确性**可以, 而且必须 ——
