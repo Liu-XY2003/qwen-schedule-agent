@@ -124,6 +124,42 @@ env4, fixed4, _ = adjust.apply_ops(
     today=TODAY, now=NOW)
 eq("★ 指定时刻已过去 -> 顺延", fixed4.get(2), datetime(2026, 12, 14, 8, 0))
 
+# ---------------------------------------------------------------- 改日期（真实测试发现的缺口）
+# 注意：要用含「报告」的事项集（ITEMS2 里有「交报告」）。
+# 一开始写成 ITEMS（买菜/实验/游戏）—— 那是测试写错，不是代码问题。
+ITEMS2 = [{"title": "开会"}, {"title": "交报告"}, {"title": "健身"}]
+eq("★ 改日期+时间: 把报告改到周五下午三点",
+   P("把报告改到周五下午三点", ITEMS2),
+   {"ops": [{"kind": "set_time", "idx": 1, "time": "15:00", "date_expr": "周五"}]})
+eq("★ 只改日期",
+   P("报告改到周五", ITEMS2),
+   {"ops": [{"kind": "set_time", "idx": 1, "date_expr": "周五"}]})
+eq("改成 也要认",
+   P("报告改成明天上午十点", ITEMS2),
+   {"ops": [{"kind": "set_time", "idx": 1, "time": "10:00", "date_expr": "明天"}]})
+
+# 只有日期没有时刻时，沿用上一版的时刻
+env5, fixed5, _ = adjust.apply_ops(
+    ENV, [{"kind": "set_time", "idx": 2, "date_expr": "周五"}], PREV,
+    today=TODAY, now=NOW)
+eq("apply: 只给日期时沿用原时刻",
+   fixed5.get(2), datetime(2026, 12, 18, 8, 0))
+
+# 日期+时刻都给了
+env6, fixed6, _ = adjust.apply_ops(
+    ENV, [{"kind": "set_time", "idx": 2, "time": "15:00", "date_expr": "周五"}],
+    PREV, today=TODAY, now=NOW)
+eq("apply: 日期+时刻都用新的", fixed6.get(2), datetime(2026, 12, 18, 15, 0))
+
+# ---------------------------------------------------------------- 目标模糊匹配
+# 用户说"会议"，模型抽的是"开会" —— 没有公共子串，但共享「会」。
+eq("★ 会议 -> 开会（单字唯一命中）",
+   P("会议改到周四上午九点", ITEMS2),
+   {"ops": [{"kind": "set_time", "idx": 0, "time": "09:00", "date_expr": "周四"}]})
+# 目标同时命中多项时必须放弃（不猜）
+ITEMS3 = [{"title": "看电影"}, {"title": "看牙医"}]
+eq("目标命中多项 -> None", P("看改到九点", ITEMS3), None)
+
 print()
 if FAILS:
     print(f"失败 {len(FAILS)}/{CHECKS}: {FAILS}")

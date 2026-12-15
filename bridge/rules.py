@@ -65,6 +65,11 @@ KF_SUFFIX = re.compile(
 HARD_WORDS = ("绝对", "必须", "一定", "别")
 SOFT_WORDS = ("尽量", "最好", "能不", "如果可以")
 
+# 句子级约束兜底用：句中含否定（"别…排" / "不要…排" / "空着"）即认为在表达限制。
+# 需要和"周X(+时段)"出现在同一句里，所以跨句不会误判。
+NEG_CLAUSE = re.compile(
+    r"(?:别|不要|不能|绝对不|不许)[^。；;\n]{0,10}?(?:排|安排|占)|空着")
+
 # ---- 时长: 「四小时」「半小时」「一个半小时」「两个半小时」「1.5 小时」「45 分钟」
 CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
           "七": 7, "八": 8, "九": 9, "十": 10}
@@ -174,6 +179,37 @@ def find_keep_free(text: str, with_spans: bool = False):
                      ("soft" if any(w in tail for w in SOFT_WORDS) else "hard")
             out.append({"kind": "keep_free", "weight": weight,
                         "day": wd, "start": rng[0], "end": rng[1]})
+
+    # ★ 句子级兜底：日期和"别排"不在同一个分句里。
+    #   实测："周三下午要去医院复查，别给我排东西" —— "周三下午" 和 "别给我排东西"
+    #   被逗号隔开，上面两个模式（间隙不允许标点）都匹配不到。
+    #   做法：按句子（。；换行）切，同句里既有『周X(+时段)』又有否定词，就算一条约束。
+    if not out:
+        for m in re.finditer(r"[^。；;\n]+", text):
+            sent = m.group(0)
+            if not NEG_CLAUSE.search(sent):
+                continue
+            dm = re.search(
+                r"周(?P<wd>[一二三四五六日天])\s*(?P<slot>上午|早上|早晨|中午|下午|傍晚|晚上|夜里|全天|整天)?",
+                sent)
+            if not dm:
+                continue
+            wd = WD.get(dm.group("wd"))
+            if not wd:
+                continue
+            slot = dm.group("slot") or "全天"
+            rng = SLOTS.get(slot, SLOTS["全天"])
+            key = (wd, rng)
+            if key in seen:
+                continue
+            seen.add(key)
+            base = m.start()
+            spans.append((base + dm.start(), base + dm.end()))
+            weight = "hard" if any(w in sent for w in HARD_WORDS) else \
+                     ("soft" if any(w in sent for w in SOFT_WORDS) else "hard")
+            out.append({"kind": "keep_free", "weight": weight,
+                        "day": wd, "start": rng[0], "end": rng[1]})
+
     return (out, spans) if with_spans else out
 
 

@@ -106,7 +106,7 @@ def fmt_clock(hm: tuple[int, int]) -> str:
 SET_TIME_RX = re.compile(
     r"(?:把|将)?\s*(?P<target>[^，。；,;:：]{1,12}?)\s*"
     r"(?:的)?(?:时间|时段)?\s*"
-    r"(?:改到|改为|改在|放到|放在|放|安排到|安排在|安排|挪到|挪|调到|调在|定在|调到)\s*"
+    r"(?:改到|改成|改为|改在|放到|放在|放|安排到|安排在|安排|挪到|挪|调到|调在|定在)\s*"
     r"(?P<rest>[^，。；,;]{1,20})")
 
 # 2) 删除："游戏不用了" / "把游戏去掉" / "取消 实验"
@@ -143,14 +143,38 @@ def _match_target(target: str, titles: list[str]) -> list[int]:
             continue
         if t in title or title in t:
             hits.append(i)
-    return hits
+    if hits:
+        return hits
+
+    # 单字唯一命中的兜底：用户说"会议"、模型抽的是"开会" —— 没有公共子串，
+    # 但共享"会"。只在"恰好**一条**事项共享字符"时才采用，避免乱配。
+    best = [i for i, title in enumerate(titles)
+            if title and (set(t) & set(title))]
+    if len(best) == 1:
+        return best
+    return []
+
+
+# 日期表达（只抓"说法"，真正的解析交给 planning.resolve_deadline）
+DATE_EXPR_RX = re.compile(
+    r"(?:下下|下|这|本|上)?周[一二三四五六日天]"
+    r"|今天|明天|后天|大后天"
+    r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+    r"|\d{1,2}\s*[-/月]\s*\d{1,2}\s*[日号]?")
+
+
+def _find_date_expr(text: str) -> str | None:
+    m = DATE_EXPR_RX.search(text or "")
+    return re.sub(r"\s+", "", m.group(0)) if m else None
 
 
 def parse_adjustment(text: str, items: list[dict]) -> dict | None:
     """解析调整语句。返回 {"ops": [...]}，解析不了返回 None。
 
     ops 的元素：
-      {"kind": "set_time", "idx": i, "time": "22:00"}
+      {"kind": "set_time", "idx": i, "time": "22:00"}           改时刻
+      {"kind": "set_time", "idx": i, "date_expr": "周五"}        改日期
+      {"kind": "set_time", "idx": i, "time": "15:00", "date_expr": "周五"}  两者都改
       {"kind": "remove",   "idx": i}
     """
     if not text or not items:
@@ -171,15 +195,21 @@ def parse_adjustment(text: str, items: list[dict]) -> dict | None:
         hits = _match_target(target, titles)
         if len(hits) != 1 or hits[0] in used:
             continue
-        clock = parse_clock(m.group("rest"))
+        rest = m.group("rest")
+        clock = parse_clock(rest)
         if clock is None:
             # 时刻可能写在目标前面："晚上十点玩游戏" 这种，再试一次
             clock = parse_clock(m.group(0))
-        if clock is None:
+        dexpr = _find_date_expr(rest) or _find_date_expr(m.group(0))
+        if clock is None and dexpr is None:
             continue
         used.add(hits[0])
-        ops.append({"kind": "set_time", "idx": hits[0],
-                    "time": fmt_clock(clock)})
+        op = {"kind": "set_time", "idx": hits[0]}
+        if clock is not None:
+            op["time"] = fmt_clock(clock)
+        if dexpr is not None:
+            op["date_expr"] = dexpr
+        ops.append(op)
 
     if not ops:
         return None
@@ -193,7 +223,12 @@ def describe(ops: list[dict], items: list[dict]) -> list[str]:
         i = op.get("idx")
         title = items[i].get("title") if isinstance(i, int) and i < len(items) else "?"
         if op["kind"] == "set_time":
-            out.append(f"把「{title}」改到 {op['time']}")
+            what = []
+            if op.get("time"):
+                what.append(op["time"])
+            if op.get("date_expr"):
+                what.insert(0, op["date_expr"])
+            out.append(f"把「{title}」改到 {' '.join(what)}".strip())
         elif op["kind"] == "remove":
             out.append(f"去掉「{title}」")
     return out
@@ -233,12 +268,24 @@ def apply_ops(env: dict, ops: list[dict], prev_assignments: list[dict],
         if op["kind"] == "remove":
             removed.add(i)
         elif op["kind"] == "set_time":
-            hh, mm = (int(x) for x in op["time"].split(":"))
             title = str(items[i].get("title") or "")
             base = prev_day.get(title)
-            d = base.date() if base else today
+            # 日期：显式给了就用它；否则沿用上一版那一项的日期
+            if op.get("date_expr"):
+                from planning import resolve_deadline
+                d = resolve_deadline(op["date_expr"], today) or (base.date() if base else today)
+            else:
+                d = base.date() if base else today
+            # 时刻：给了就换；没给（只说改日期）就沿用上一版的时刻
+            if op.get("time"):
+                hh, mm = (int(x) for x in op["time"].split(":"))
+            elif base:
+                hh, mm = base.hour, base.minute
+            else:
+                hh, mm = 9, 0
             dt = datetime.combine(d, time(hh, mm))
-            if dt < now:                      # 那个时刻已过 -> 挪到今天
+            # 没显式给日期时，如果那个时刻已经过了，顺延到下一个可排的时刻
+            if dt < now and not op.get("date_expr"):
                 dt = datetime.combine(today, time(hh, mm))
                 if dt < now:
                     dt = dt + __import__("datetime").timedelta(days=1)

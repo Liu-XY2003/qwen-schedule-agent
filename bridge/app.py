@@ -393,18 +393,29 @@ def plan_endpoint(body: PlanIn):
                 return JSONResponse({"error": f"调整后排期失败: {e}"}, status_code=422)
             # 跳过后面的整体抽取
             return _finish_plan(out, env, res, body.session, prev, t0,
-                                adjusted_desc, LAST_PLANS)
+                                adjusted_desc, LAST_PLANS,
+                                base_text=(state or {}).get("text"))
+
+    # ★ 兜底：追加的不是"调整语句"（比如一条新限制"周三上午别排东西"）。
+    #   此时前端只发了这一句，**不能拿它单独重抽** —— 那样会把原有事项全丢掉。
+    #   必须用「原始素材 + 追加」，并且沿用 base_text。
+    base_text = (state or {}).get("text")
+    if state and base_text:
+        text_for_plan = base_text.rstrip("。；; ") + "；" + body.text.strip()
+    else:
+        text_for_plan = body.text.strip()
 
     try:
-        env, res = plan_from_text(body.text.strip(), llama_url=LLAMA_URL,
-                                  prev=prev)
+        env, res = plan_from_text(text_for_plan, llama_url=LLAMA_URL, prev=prev)
     except Exception as e:
         return JSONResponse({"error": f"抽取失败: {e}"}, status_code=422)
 
-    return _finish_plan(out, env, res, body.session, prev, t0, None, LAST_PLANS)
+    return _finish_plan(out, env, res, body.session, prev, t0, None, LAST_PLANS,
+                        base_text=text_for_plan)
 
 
-def _finish_plan(out, env, res, session, prev, t0, adjusted_desc, store):
+def _finish_plan(out, env, res, session, prev, t0, adjusted_desc, store,
+                 base_text=None):
     """把计划结果整理成响应，并记住这一版（供下一轮调整用）。"""
     out = dict(out)
     out["envelope"] = env
@@ -435,6 +446,9 @@ def _finish_plan(out, env, res, session, prev, t0, adjusted_desc, store):
     }
     if res.feasible:
         store[session] = {"assignments": new_asg, "envelope": env,
+                          # 记住原始素材：兜底重抽时要用「原文 + 追加」，
+                          # 只拿追加的那句去重抽会把原有事项全丢掉
+                          "text": base_text or "",
                           "at": datetime.now().isoformat(timespec="seconds")}
     return out
 
