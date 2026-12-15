@@ -289,6 +289,12 @@ class PlanIn(BaseModel):
     keep: bool = False
 
 
+class PlanFlagIn(BaseModel):
+    """前端「这条不对」按钮的请求体：log_id + 可选的一句备注。"""
+    id: str
+    note: str = ""
+
+
 @app.middleware("http")
 async def _auth_gate(request: Request, call_next):
     """设了 SCHED_TOKEN 时, 所有 /api/* 都要带令牌。
@@ -326,10 +332,18 @@ def health(request: Request):
         return {"ready": h["ok"], "auth_required": True,
                 "error": None if h["ok"] else h.get("error"),
                 "backend": "llama.cpp + json_schema 约束解码"}
+    # 规划用的模型地址要单独报出来：一阶段 0.6B 和二阶段 4B 是两个端口，
+    # 只看 llama_url 会以为规划也走了 4B（踩过：/api/plan 曾一直用 0.6B）。
+    try:
+        import planning as _planning
+        plan_url = _planning.LLAMA_URL
+    except Exception:
+        plan_url = None
     return {"ready": h["ok"],
             "error": None if h["ok"] else h.get("error"),
             "backend": "llama.cpp + json_schema 约束解码",
             "llama_url": LLAMA_URL, "llama_ok": h["ok"], "llama_err": h.get("error"),
+            "plan_llama_url": plan_url,
             "n_ctx": h.get("n_ctx"),
             "schema_drift": check_drift(SCHEMA_PATH), "events": STORE.count(),
             "auth_required": bool(TOKEN),
@@ -390,11 +404,15 @@ def plan_endpoint(body: PlanIn):
                 res = plan_from_envelope(env2, prev=prev, fixed_starts=fixed)
                 env = env2
             except Exception as e:
+                _record_error(body.text.strip(), body.session, str(e),
+                              kind="adjust_error",
+                              base_text=(state or {}).get("text"))
                 return JSONResponse({"error": f"调整后排期失败: {e}"}, status_code=422)
             # 跳过后面的整体抽取
             return _finish_plan(out, env, res, body.session, prev, t0,
                                 adjusted_desc, LAST_PLANS,
-                                base_text=(state or {}).get("text"))
+                                base_text=(state or {}).get("text"),
+                                text=body.text.strip())
 
     # ★ 兜底：追加的不是"调整语句"（比如一条新限制"周三上午别排东西"）。
     #   此时前端只发了这一句，**不能拿它单独重抽** —— 那样会把原有事项全丢掉。
@@ -406,17 +424,28 @@ def plan_endpoint(body: PlanIn):
         text_for_plan = body.text.strip()
 
     try:
-        env, res = plan_from_text(text_for_plan, llama_url=LLAMA_URL, prev=prev)
+        # ★ 不要传 llama_url=LLAMA_URL（那是**一阶段**的 0.6B 地址）。
+        #   plan_from_text 内部会把这个参数写进 planning 模块的全局 LLAMA_URL，
+        #   把 SCHED_PLAN_LLAMA_URL（微调后的 4B）覆盖掉 —— 实测导致 /api/plan
+        #   一直用 0.6B 抽取，时长/截止全错，而 supervisor 日志看着一切正常。
+        #   传 None 让 planning 自己按 SCHED_PLAN_LLAMA_URL -> SCHED_LLAMA_URL 解析。
+        env, res = plan_from_text(text_for_plan, prev=prev)
     except Exception as e:
+        _record_error(body.text.strip(), body.session, str(e),
+                      base_text=text_for_plan)
         return JSONResponse({"error": f"抽取失败: {e}"}, status_code=422)
 
     return _finish_plan(out, env, res, body.session, prev, t0, None, LAST_PLANS,
-                        base_text=text_for_plan)
+                        base_text=text_for_plan, text=body.text.strip())
 
 
 def _finish_plan(out, env, res, session, prev, t0, adjusted_desc, store,
-                 base_text=None):
-    """把计划结果整理成响应，并记住这一版（供下一轮调整用）。"""
+                 base_text=None, text=None):
+    """把计划结果整理成响应，并记住这一版（供下一轮调整用）。
+
+    每次请求都会在最后调用 _record_plan 记一条本地日志（失败样本收集，
+    见 plan_log.py），返回里带 log_id 供前端「这条不对」标记。
+    """
     out = dict(out)
     out["envelope"] = env
     out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000)
@@ -426,31 +455,102 @@ def _finish_plan(out, env, res, session, prev, t0, adjusted_desc, store,
     if res is None:                              # clarify / reject
         out["plan"] = None
         out["message"] = env.get("question") or "这段文字里没有可规划的事项"
-        return out
+    else:
+        new_asg = [
+            {"task_id": a.task_id, "title": a.title,
+             "start": a.start.isoformat(), "end": a.end.isoformat(),
+             "chunk": a.chunk}
+            for a in res.assignments
+        ]
+        out["plan"] = {
+            "feasible": res.feasible,
+            "objective": res.objective,
+            "solve_ms": res.solve_ms,
+            "violations": res.violations,
+            "note": res.note or None,
+            "assignments": new_asg,
+            "diff": _plan_diff(prev or [], new_asg) if prev else None,
+            "prev_count": len(prev or []),
+        }
+        if res.feasible:
+            store[session] = {"assignments": new_asg, "envelope": env,
+                              # 记住原始素材：兜底重抽时要用「原文 + 追加」，
+                              # 只拿追加的那句去重抽会把原有事项全丢掉
+                              "text": base_text or "",
+                              "at": datetime.now().isoformat(timespec="seconds")}
 
-    new_asg = [
-        {"task_id": a.task_id, "title": a.title,
-         "start": a.start.isoformat(), "end": a.end.isoformat(),
-         "chunk": a.chunk}
-        for a in res.assignments
-    ]
-    out["plan"] = {
-        "feasible": res.feasible,
-        "objective": res.objective,
-        "solve_ms": res.solve_ms,
-        "violations": res.violations,
-        "note": res.note or None,
-        "assignments": new_asg,
-        "diff": _plan_diff(prev or [], new_asg) if prev else None,
-        "prev_count": len(prev or []),
-    }
-    if res.feasible:
-        store[session] = {"assignments": new_asg, "envelope": env,
-                          # 记住原始素材：兜底重抽时要用「原文 + 追加」，
-                          # 只拿追加的那句去重抽会把原有事项全丢掉
-                          "text": base_text or "",
-                          "at": datetime.now().isoformat(timespec="seconds")}
+    out["log_id"] = _record_plan(text, env, out.get("plan"), out["elapsed_ms"],
+                                 session, adjusted_desc, base_text)
     return out
+
+
+def _record_plan(text, env, plan, elapsed_ms, session, adjusted_desc, base_text):
+    """失败样本收集：记一条。任何异常都不能影响主流程。"""
+    try:
+        import plan_log
+        if adjusted_desc:
+            kind = "adjust"
+        elif base_text and text and base_text.strip() != text.strip():
+            kind = "append"           # 追加素材后整体重抽
+        else:
+            kind = "plan"
+        feasible = None
+        if plan is not None:
+            feasible = bool(plan.get("feasible"))
+        elif env.get("status") in ("clarify", "reject"):
+            feasible = False
+        return plan_log.record(
+            text=text or "", envelope=env, feasible=feasible,
+            assignments=(plan or {}).get("assignments"),
+            elapsed_ms=elapsed_ms or 0, session=session, kind=kind,
+            base_text=base_text, adjusted=adjusted_desc or None)
+    except Exception:
+        return None
+
+
+def _record_error(text, session, err, kind="error", base_text=None):
+    """模型/求解失败（422）也要进日志 —— 这些恰恰是最该复盘的失败。"""
+    try:
+        import plan_log
+        return plan_log.record(
+            text=text or "", envelope={"status": "error"}, feasible=None,
+            assignments=None, elapsed_ms=0, session=session, kind=kind,
+            base_text=base_text)
+    except Exception:
+        return None
+
+
+@app.post("/api/plan/flag")
+def plan_flag(body: PlanFlagIn):
+    """把某条规划标成「不对」—— 失败样本收集的入口（前端按钮调这里）。"""
+    try:
+        import plan_log
+    except ImportError:
+        return JSONResponse({"error": "plan_log 不可用"}, status_code=503)
+    if not plan_log.flag(body.id.strip(), body.note.strip()):
+        return JSONResponse({"error": "记录 id 为空或写入失败"}, status_code=400)
+    return {"ok": True, "id": body.id}
+
+
+@app.get("/api/plan/stats")
+def plan_stats():
+    """看看用过多少、各状态占比、被标不对多少 —— 反馈回路的仪表。"""
+    try:
+        import plan_log
+    except ImportError:
+        return JSONResponse({"error": "plan_log 不可用"}, status_code=503)
+    return plan_log.stats()
+
+
+@app.get("/api/plan/failures")
+def plan_failures(limit: int = 50):
+    """被标记为「不对」的记录（带完整输入输出，供复盘/做下一轮数据）。"""
+    try:
+        import plan_log
+    except ImportError:
+        return JSONResponse({"error": "plan_log 不可用"}, status_code=503)
+    fs = plan_log.failures()[:max(1, min(limit, 500))]
+    return {"count": len(fs), "failures": fs}
 
 
 # 会话级：记住上一版计划，用于"保持已排好的不动"
@@ -1128,6 +1228,35 @@ function showPlan(cls, html){
 let PLANSEL = null;   // { asg: [...], accepted: [id...], diff: {...} }
 let PLANENV = null;
 let PLAN_TEXT = "";                                  // 本次规划的原始素材
+let PLAN_LOG_ID = null;                              // 本轮请求的日志 id（"这条不对"用）
+// 「这条不对」按钮 —— 失败样本收集的入口。点一下就把这一轮的输入+输出标成失败。
+function planFlagBtn(){
+  return PLAN_LOG_ID
+    ? '<button class="mini ghost" data-flag="1" title="把这一轮记下来，作为改进的样本">这条不对</button>'
+    : '';
+}
+async function flagPlan(btn){
+  if(!PLAN_LOG_ID) return;
+  btn.disabled = true;
+  try{
+    const note = (window.prompt("哪里不对？（可留空）", "") || "").trim();
+    const r = await api("/api/plan/flag", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({id: PLAN_LOG_ID, note: note})
+    });
+    const j = await r.json();
+    if(r.ok){ btn.textContent = "已记下"; }
+    else { btn.textContent = "记失败"; btn.disabled = false; }
+  }catch(e){ btn.textContent = "记失败"; btn.disabled = false; }
+}
+// innerHTML 渲染出来的按钮不会自己带事件，得每次渲染后重新绑
+function bindFlagBtn(root){
+  (root || document).querySelectorAll("[data-flag]").forEach(b => {
+    if(b.dataset.bound) return;
+    b.dataset.bound = "1";
+    b.addEventListener("click", () => flagPlan(b));
+  });
+}
 let PLAN_SESSION = "s" + Math.random().toString(36).slice(2, 10);
 
 async function makePlan(){
@@ -1158,6 +1287,7 @@ async function runPlan(text, keep, btn, label){
       body: JSON.stringify({text, session: PLAN_SESSION, keep})
     });
     const j = await r.json();
+    PLAN_LOG_ID = j.log_id || null;          // 早于任何 return，失败分支也要能标记
     if(!r.ok){
       showPlan("err", "规划失败：" + esc(j.error || ("HTTP " + r.status)) +
         (j.hint ? "<br><span style='opacity:.8'>" + esc(j.hint) + "</span>" : ""));
@@ -1165,12 +1295,14 @@ async function runPlan(text, keep, btn, label){
     }
     const env = j.envelope || {};
     if(!j.plan){
-      showPlan("warn", "<b>" + esc(j.message || "没有可规划的事项") + "</b>");
+      showPlan("warn", "<b>" + esc(j.message || "没有可规划的事项") + "</b>" + planFlagBtn());
+      bindFlagBtn();
       return;
     }
     if(!j.plan.feasible){
       const vs = (j.plan.violations || []).map(esc).join("<br>");
-      showPlan("err", "<b>排不出来</b>" + (vs ? "<br>" + vs : ""));
+      showPlan("err", "<b>排不出来</b>" + (vs ? "<br>" + vs : "") + planFlagBtn());
+      bindFlagBtn();
       return;
     }
     const asg = j.plan.assignments || [];
@@ -1237,6 +1369,7 @@ function renderPlan(){
     '<button class="mini" data-pk="inv">反选</button>' +
     '<span class="pcount" id="pkcount"></span>' +
     '<button id="paccept">采纳选中的</button>' +
+    planFlagBtn() +
     '</div>';
 
   // 多轮调整时，把每条的状态（移动/新增）标出来 —— 这就是"改一处不动全局"的可见证据
@@ -1284,6 +1417,7 @@ function renderPlan(){
     });
   });
   $("#paccept").addEventListener("click", acceptPlan);
+  bindFlagBtn($("#planout"));
   pRefreshCount();
 }
 

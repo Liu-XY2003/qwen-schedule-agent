@@ -160,6 +160,38 @@ eq("★ 会议 -> 开会（单字唯一命中）",
 ITEMS3 = [{"title": "看电影"}, {"title": "看牙医"}]
 eq("目标命中多项 -> None", P("看改到九点", ITEMS3), None)
 
+# ---------------------------------------------------------------- 改期撞上旧截止
+# 实测："下周四要交报告两小时" + "把报告改到下周五下午三点"：
+#   新时间晚于旧截止 -> 硬指定与截止冲突 -> 计划不可行 -> 退回软约束 -> 落到"现在"
+#   用户既然明确说了新时间，旧截止就该作废。
+ENV_DL = {"status": "ok",
+          "items": [{"title": "交报告", "duration_min": 120,
+                     "deadline_date": "下周四"}],
+          "constraints": []}
+PREV_DL = [{"title": "交报告", "start": "2026-12-17T09:00:00",
+            "end": "2026-12-17T11:00:00"}]
+env7, fixed7, _ = adjust.apply_ops(
+    ENV_DL, [{"kind": "set_time", "idx": 0, "time": "15:00",
+              "date_expr": "下周五"}], PREV_DL,
+    today=date(2026, 12, 15), now=datetime(2026, 12, 15, 18, 0))
+eq("★ 改期晚于旧截止 -> 旧截止被清掉",
+   env7["items"][0].get("deadline_date"), None)
+eq("★ 改期后的时间仍然是 下周五 15:00",
+   fixed7.get(0), datetime(2026, 12, 25, 15, 0))
+eq("原入参不被修改", ENV_DL["items"][0].get("deadline_date"), "下周四")
+
+# 改期没超过截止时，截止应当保留
+ENV_DL2 = {"status": "ok",
+           "items": [{"title": "交报告", "duration_min": 120,
+                      "deadline_date": "下周五"}],
+           "constraints": []}
+env8, _, _ = adjust.apply_ops(
+    ENV_DL2, [{"kind": "set_time", "idx": 0, "time": "10:00",
+               "date_expr": "下周三"}], PREV_DL,
+    today=date(2026, 12, 15), now=datetime(2026, 12, 15, 18, 0))
+eq("改期未超过截止 -> 截止保留",
+   env8["items"][0].get("deadline_date"), "下周五")
+
 print()
 if FAILS:
     print(f"失败 {len(FAILS)}/{CHECKS}: {FAILS}")

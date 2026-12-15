@@ -108,6 +108,13 @@ def extract(text: str, *, llama_url: str | None = None,
         env = json.loads(raw)
     except Exception as e:
         raise ValueError(f"模型输出不是合法 JSON: {raw[:200]!r} ({e})")
+    # ★ 模型偶尔给出 status=ok 但 items 为空（自相矛盾）。
+    #   原来 validate 直接抛错 -> 接口 422「抽取失败」，用户看到的是"服务出错"。
+    #   实际上这等价于"没抽到可安排的事" —— 按 reject 处理即可。
+    if env.get("status") == "ok" and not env.get("items"):
+        env["status"] = "reject"
+        env.setdefault("items", [])
+        env.setdefault("constraints", [])
     validate(env)
     if use_rules and env.get("status") == "ok":
         # 规则补齐: 只动 constraints / duration_min / deadline_*, 不改条数和标题

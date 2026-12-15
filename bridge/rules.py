@@ -192,19 +192,35 @@ def find_keep_free(text: str, with_spans: bool = False):
             dm = re.search(
                 r"周(?P<wd>[一二三四五六日天])\s*(?P<slot>上午|早上|早晨|中午|下午|傍晚|晚上|夜里|全天|整天)?",
                 sent)
-            if not dm:
-                continue
-            wd = WD.get(dm.group("wd"))
+            if dm:
+                wd = WD.get(dm.group("wd"))
+                if not wd:
+                    continue
+                slot = dm.group("slot") or "全天"
+                span_start, span_end = dm.start(), dm.end()
+            else:
+                # 相对日期：今天/明天/后天/大后天（真实口语里很常见）
+                rm = re.search(
+                    r"(?P<rel>大后天|后天|明天|今天)\s*"
+                    r"(?P<slot>上午|早上|早晨|中午|下午|傍晚|晚上|夜里|全天|整天)?",
+                    sent)
+                if not rm:
+                    continue
+                off = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3}[rm.group("rel")]
+                from datetime import date as _date, timedelta as _td
+                wd = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][
+                    (_date.today() + _td(days=off)).weekday()]
+                slot = rm.group("slot") or "全天"
+                span_start, span_end = rm.start(), rm.end()
             if not wd:
                 continue
-            slot = dm.group("slot") or "全天"
             rng = SLOTS.get(slot, SLOTS["全天"])
             key = (wd, rng)
             if key in seen:
                 continue
             seen.add(key)
             base = m.start()
-            spans.append((base + dm.start(), base + dm.end()))
+            spans.append((base + span_start, base + span_end))
             weight = "hard" if any(w in sent for w in HARD_WORDS) else \
                      ("soft" if any(w in sent for w in SOFT_WORDS) else "hard")
             out.append({"kind": "keep_free", "weight": weight,
@@ -262,6 +278,37 @@ def _scope_for(title: str, clauses: list[str]) -> str | None:
     return best if best_len >= 2 else None
 
 
+def _item_scopes(clause: str, titles: list[str]) -> dict[str, str]:
+    """把一个"含多个事项"的 clause 按逗号拆开，给每个事项算自己的 scope。
+
+    背景（实测踩坑）：`split_clauses` 只按 ；。换行 分句，**不按逗号**。
+    真实用户常写一整句：
+        "周一上午要交周报，周二下午两点和客户开需求评审会，周四前把方案初稿写完，大概三小时"
+    整句是一个 clause，`_scope_for` 命中整句，于是第一个日期（周一）和第一个
+    时长（三小时）被套到了**所有**事项上 —— 模型原本是对的 30/60/180 被改成
+    180/180/180。合成数据用分号分隔，所以之前没暴露。
+
+    拆法：按逗号切成小段；事项取"含自己标题的那段 + 后面不含其它标题的段"
+    （这样紧跟的"大概三小时"能归到前一个事项）。
+    """
+    segs = [s for s in re.split(r"[，,]", clause) if s.strip()]
+    scopes: dict[str, str] = {}
+    for i, seg in enumerate(segs):
+        mine = [t for t in titles if t and t in seg]
+        if not mine:
+            continue
+        buf = [seg]
+        for nxt in segs[i + 1:]:
+            if any(t and t in nxt for t in titles):
+                break
+            buf.append(nxt)
+        scope = "，".join(buf)
+        for t in mine:
+            if t not in scopes or len(scope) < len(scopes[t]):
+                scopes[t] = scope
+    return scopes
+
+
 def augment(env: dict, text: str) -> dict:
     """用规则补全/校正模型输出。规则优先, 模型结果作为兜底。
 
@@ -280,9 +327,19 @@ def augment(env: dict, text: str) -> dict:
     item_text = blank_spans(text, spans)
     clauses = split_clauses(item_text)
 
+    # ★ 同一句里挤了多个事项时按逗号细分归属，否则第一个日期/时长会覆盖所有事项
+    titles = [str(it.get("title") or "") for it in items]
+    refined: dict[str, str] = {}
+    for c in clauses:
+        n = sum(1 for t in titles if t and t in c)
+        if n >= 2:
+            for t, s in _item_scopes(c, titles).items():
+                if t not in refined or len(s) < len(refined[t]):
+                    refined[t] = s
+
     for it in items:
         title = str(it.get("title") or "")
-        scope = _scope_for(title, clauses)
+        scope = refined.get(title) or _scope_for(title, clauses)
         if scope is None:
             continue                       # 定位不到就保留模型原值, 宁可不改
 

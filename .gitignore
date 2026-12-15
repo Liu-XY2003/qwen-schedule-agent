@@ -84,9 +84,12 @@ _release/
 # 规划求解器的隔离环境
 .venv-planner/
 
-# ����/���Բ��ϵ� docx �м���pdf �� md ���ǽ����
+# 简历/面试材料的 docx 中间产物（pdf 与 md 才是交付物）
 docs/career/*.docx
 
 
 docs/career/_layout_check.*
 
+
+# 失败样本收集（plan_log.jsonl）— 个人使用数据，不进仓库
+local/*.jsonl

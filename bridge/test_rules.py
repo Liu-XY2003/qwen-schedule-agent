@@ -137,6 +137,28 @@ eq("有周X也有否定词但在别句 -> 不跨句",
    rules.find_keep_free("周三要去医院。谢谢，别客气。"),
    [])
 
+# ---- 回归: 一句话里用逗号并列多个事项，规则不能把第一个日期/时长套给所有事项
+# 真实场景测试发现的：模型原始输出 30/60/180 是对的，规则层却全改成 180、截止全变周一
+_multi = {
+    "status": "ok",
+    "items": [
+        {"title": "周报", "duration_min": 30, "deadline_date": "周一上午"},
+        {"title": "需求评审会", "duration_min": 60, "deadline_date": "周二下午",
+         "deadline_time": "14:00"},
+        {"title": "方案初稿", "duration_min": 180, "deadline_date": "周四前"},
+    ],
+    "constraints": [],
+}
+_mo = rules.augment(
+    _multi,
+    "周一上午要交周报，周二下午两点和客户开需求评审会，周四前把方案初稿写完，大概三小时")
+eq("逗号并列多事项: 周报时长保持 30", _mo["items"][0]["duration_min"], 30)
+eq("逗号并列多事项: 需求评审会时长保持 60", _mo["items"][1]["duration_min"], 60)
+eq("逗号并列多事项: 方案初稿时长 180", _mo["items"][2]["duration_min"], 180)
+eq("逗号并列多事项: 方案初稿日期 周四", _mo["items"][2]["deadline_date"], "周四")
+eq("逗号并列多事项: 需求评审会时间 14:00",
+   _mo["items"][1]["deadline_time"], "14:00")
+
 
 # ---- 回归: 模型给的约束必须能落地, 否则是编的
 def _aug(cons, text):

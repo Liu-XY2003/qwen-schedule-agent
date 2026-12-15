@@ -291,6 +291,22 @@ def apply_ops(env: dict, ops: list[dict], prev_assignments: list[dict],
                     dt = dt + __import__("datetime").timedelta(days=1)
             fixed_raw[i] = dt
 
+            # ★ 用户把事项推迟到自己的截止之后了 —— 旧截止已经作废。
+            #   实测："周四要交报告" + "把报告改到周五下午三点" -> 硬指定与
+            #   原截止冲突，整个计划不可行（退回软约束后落到"现在"）。
+            #   用户既然明确说了新时间，就以新时间为准，清掉过期的截止。
+            it = items[i]
+            if it.get("deadline_date"):
+                from planning import resolve_deadline, resolve_time
+                dl = resolve_deadline(it.get("deadline_date"), today)
+                if dl is not None:
+                    dlt = resolve_time(it.get("deadline_time"))
+                    dl_dt = datetime.combine(
+                        dl, dlt or time(23, 59))
+                    if dt > dl_dt:
+                        it.pop("deadline_date", None)
+                        it.pop("deadline_time", None)
+
     # 重建 items，并做旧下标 -> 新下标映射
     new_items, idx_map = [], {}
     for i, it in enumerate(items):

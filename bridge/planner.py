@@ -424,7 +424,11 @@ def _expand(tasks: Sequence[Task]) -> dict[str, dict]:
     """把任务展开成 1 或多块（可拆分任务）。"""
     out: dict[str, dict] = {}
     for t in tasks:
-        if t.splittable and t.duration_min >= 2 * t.min_chunk_min:
+        # ★ 用户硬指定了开始时间的任务**不拆块**。
+        #   实测："把报告改到周六下午三点"（报告 2 小时、可拆分）→ 只有第 0 块
+        #   被锁在周六 15:00，第 1 块飘回"现在"，还排在第一块之前 —— 用户看到的
+        #   是"报告被移动了"却没真的全过去。硬指定时整件事就该从那个点开始。
+        if t.splittable and t.duration_min >= 2 * t.min_chunk_min and t.fixed_start is None:
             k = min(t.max_chunks, max(2, t.duration_min // max(1, t.min_chunk_min)))
             # 均分, 余数补给前面的块
             base = t.duration_min // k
